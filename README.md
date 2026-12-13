@@ -22,3 +22,9 @@ Build: `npm install`, then `npm run build` (shell into `dist/`, modules into `di
 1. Shell and home, Generative and Image inside, ⌘K, Inbox, sync and device status. (this one)
 2. Sketchbook (Apple Pencil, vector strokes into Generative), shared Library.
 3. Board, Editions, Plot log, Publish to the website and Instagram.
+
+## Board (module 07)
+Michal's Miro-like board, which runs on his Cloudflare Worker (`boards.wojtkiewicz-michal.workers.dev`, D1 `boards`, R2 `boards-images`, behind Cloudflare Access).
+- `apps/board/board.html`: the board page as the Worker serves it (unchanged). `scripts/board.mjs` builds `dist/board/` from it with the Studio look, Studio theme, back link, offline worker, and sync pointed at the Worker's `/api`.
+- `apps/board/worker.js`: the Worker to deploy (adds CORS for Studio's address only). `worker.original.js`: the version before Studio.
+- Studio reaches the Worker with a Cloudflare Access service token (Client ID and secret, Studio › Settings › Board, stored per browser).

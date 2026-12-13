@@ -29,7 +29,7 @@ const S = {
   libTab: (localStorage.getItem("studio.libTab") as LibTab) || "palette",
   built: { palettes: builtinPalettes(), pens: [], tools: builtinTools() } as Builtins,
   editing: null as string | null, unmount: null as null | (() => void),
-  pending: null as number | null,
+  pending: null as number | null, boardCount: null as number | null,
   syncing: false,
   storage: "" as string, persisted: false,
 };
@@ -65,6 +65,36 @@ function openImage(id?: string) {
   location.href = "./image/";
 }
 function openContactSheet() { location.href = "./contact-sheet/"; }
+function openBoard() { location.href = "./board/"; }
+/** Board connection on this device: the Worker's address and the Cloudflare Access service token. */
+interface BoardConn { url: string; id: string; secret: string }
+const BOARD_URL = "https://boards.wojtkiewicz-michal.workers.dev";
+function boardConn(): BoardConn | null { try { const c = JSON.parse(localStorage.getItem("studio.board") || "null"); return c?.url && c?.id && c?.secret ? c : null; } catch { return null; } }
+async function testBoard(c: BoardConn): Promise<string> {
+  let r: Response;
+  try { r = await fetch(c.url.replace(/\/+$/, "") + "/api/ping", { mode: "cors", credentials: "omit", redirect: "manual", cache: "no-store", headers: { "CF-Access-Client-Id": c.id, "CF-Access-Client-Secret": c.secret } }); }
+  catch { throw new Error(navigator.onLine ? "Could not get in. Check the Client ID and secret, the Service Auth policy on the board’s Access application, “Bypass OPTIONS requests to origin”, and that the updated worker.js is deployed." : "You are offline."); }
+  if (r.type === "opaqueredirect" || r.status === 401 || r.status === 403) throw new Error("Access refused the token. Check the Client ID and Secret, and that the Service Auth policy is on the board's Access application.");
+  if (!r.ok) throw new Error(`The Worker answered ${r.status}.`);
+  const j = await r.json(); if (!j.db || !j.bucket) throw new Error("Reached the Worker, but its database or image storage is not connected.");
+  return `Connected · Worker build ${j.version}`;
+}
+/** Boards on this device, from the board's own storage (null before the board has been opened here). */
+function boardCount(): Promise<number | null> {
+  return new Promise((res) => {
+    try {
+      const r = indexedDB.open("project-boards");
+      r.onsuccess = () => {
+        const db = r.result;
+        if (!db.objectStoreNames.contains("boards")) { db.close(); return res(null); }
+        const q = db.transaction("boards").objectStore("boards").getAll();
+        q.onsuccess = () => { res((q.result as { deleted?: boolean }[]).filter((b) => !b.deleted).length); db.close(); }; q.onerror = () => { res(null); db.close(); };
+      };
+      r.onupgradeneeded = () => { r.transaction?.abort(); };
+      r.onerror = () => res(null);
+    } catch { res(null); }
+  });
+}
 /** Photo count from Contact Sheet's own library on this device (null if it has not been opened here yet). */
 function contactSheetCount(): Promise<number | null> {
   return new Promise((res) => {
@@ -88,7 +118,7 @@ function openSketch(id: string) { location.hash = "#sketch/" + id; }
 // ---------------------------------------------------------------- data
 async function loadData() {
   const [gen, img, items, sks, lib] = await Promise.all([genStore.list().catch(() => []), imgStore.list().catch(() => []), inbox.list().catch(() => []), sketches.list().catch(() => []), library.list().catch(() => [])]);
-  S.genCount = gen.length; S.imgCount = img.length; S.items = items; S.sketches = sks; S.lib = lib; S.csCount = await contactSheetCount();
+  S.genCount = gen.length; S.imgCount = img.length; S.items = items; S.sketches = sks; S.lib = lib; S.csCount = await contactSheetCount(); S.boardCount = await boardCount();
   S.built.pens = await builtinPens().catch(() => []);
   S.works = [
     ...gen.map((p) => ({ module: "generative" as const, id: p.id, name: genName(p), updated: p.updated, thumb: p.thumb })),
@@ -110,7 +140,7 @@ const viewName: Record<View, string> = { home: "Home", inbox: "Inbox", settings:
 function render(): void {
   if (S.editing) return renderEditor();
   if (S.unmount) { S.unmount(); S.unmount = null; }
-  const later = [["Board", "R3"], ["Editions", "R3"], ["Plot log", "R3"], ["Publish", "R3"]];
+  const later = [["Editions", "R3"], ["Plot log", "R3"], ["Publish", "R3"]];
   app.innerHTML = `<div class="sheet"><div class="layout">
     <header class="top">
       <button class="search" data-act="palette" aria-label="Search or run a command">${icon.search}<span>Search everything or type a command</span><span class="m" style="margin-left:auto">⌘K</span></button>
@@ -127,8 +157,9 @@ function render(): void {
         <button class="item" data-act="go" data-v="inbox" ${S.view === "inbox" ? 'aria-current="page"' : ""}><span class="n">04</span><span>Inbox</span><span class="x" data-inbox-count>${S.items.length}</span></button>
         <button class="item" data-act="go" data-v="sketchbook" ${S.view === "sketchbook" ? 'aria-current="page"' : ""}><span class="n">05</span><span>Sketchbook</span><span class="x">${S.sketches.length}</span></button>
         <button class="item" data-act="go" data-v="library" ${S.view === "library" ? 'aria-current="page"' : ""}><span class="n">06</span><span>Library</span><span class="x">${S.lib.length}</span></button>
+        <button class="item" data-act="open-board"><span class="n">07</span><span>Board</span><span class="x">${S.boardCount ?? (boardConn() ? "–" : "Set up")}</span></button>
         <div class="group m muted">Coming</div>
-        ${later.map(([n, r], i) => `<div class="item later" aria-disabled="true"><span class="n">${pad(i + 7)}</span><span>${n}</span><span class="x">${r}</span></div>`).join("")}
+        ${later.map(([n, r], i) => `<div class="item later" aria-disabled="true"><span class="n">${pad(i + 8)}</span><span>${n}</span><span class="x">${r}</span></div>`).join("")}
         <button class="item" data-act="go" data-v="settings" ${S.view === "settings" ? 'aria-current="page"' : ""}><span class="n">99</span><span>Settings</span><span class="x"></span></button>
       </nav>
       <div class="tblock"><div class="cells">
@@ -224,12 +255,20 @@ function viewSettings() {
           <div class="field" style="grid-column:1 / -1"><label for="s-token">Access token${c.token ? " (saved; paste a new one to replace it)" : ""}</label><input id="s-token" name="token" type="password" autocomplete="off" placeholder="${c.token ? "••••••••" : "Fine-grained token: appls-projects only, Contents read and write"}"></div>
           <div class="row" style="grid-column:1 / -1"><button class="btn primary" type="submit">Save and test</button>${getConfig() ? '<button class="btn danger" type="button" data-act="sync-off">Turn off sync on this device</button>' : ""}<span class="m muted" data-test></span></div>
         </form>
+        <span class="m" style="margin-top:12px">Board</span>
+        <p class="t">Your boards live on your Cloudflare Worker (database and image storage), behind Cloudflare Access. Studio reaches them with an Access service token. Enter it once on each device; it stays in this browser only.</p>
+        <form class="grid2" data-form="board">
+          <div class="field" style="grid-column:1 / -1"><label for="b-url">Worker address</label><input id="b-url" name="url" value="${esc(boardConn()?.url || BOARD_URL)}" autocomplete="off"></div>
+          <div class="field"><label for="b-id">Client ID</label><input id="b-id" name="id" value="${esc(boardConn()?.id || "")}" autocomplete="off" placeholder="ends in .access"></div>
+          <div class="field"><label for="b-secret">Client secret${boardConn() ? " (saved; paste a new one to replace it)" : ""}</label><input id="b-secret" name="secret" type="password" autocomplete="off" placeholder="${boardConn() ? "••••••••" : "Shown once when the token is made"}"></div>
+          <div class="row" style="grid-column:1 / -1"><button class="btn primary" type="submit">Save and test</button>${boardConn() ? '<button class="btn danger" type="button" data-act="board-off">Remove from this device</button>' : ""}<span class="m muted" data-btest></span></div>
+        </form>
         <span class="m" style="margin-top:12px">Appearance</span>
         <div class="row"><button class="btn ${getTheme() === "light" ? "primary" : ""}" data-act="theme-set" data-t="light">Light</button><button class="btn ${getTheme() === "dark" ? "primary" : ""}" data-act="theme-set" data-t="dark">Dark</button><span class="t">Applies to Studio and every module on this device.</span></div>
         <span class="m" style="margin-top:12px">Install</span>
         <p class="t">iPad: open Studio in Safari, Share › Add to Home Screen. PC: the install icon at the right of Chrome's or Edge's address bar. Once installed, Studio and its modules open offline.</p>
         <span class="m" style="margin-top:12px">About</span>
-        <p class="t">APPLS Studio ${esc(VERSION)}. Modules: Generative, Image, Contact Sheet, Sketchbook, Library (photo library; needs Chrome or Edge on the PC for folder access). Coming: Board, Editions, Plot log and Publish to the website and Instagram (release 3).</p>
+        <p class="t">APPLS Studio ${esc(VERSION)}. Modules: Generative, Image, Contact Sheet, Sketchbook, Library (photo library; needs Chrome or Edge on the PC for folder access). Board (your Cloudflare boards). Coming: Editions, Plot log and Publish to the website and Instagram (release 3).</p>
       </div></section>`;
 }
 
@@ -284,6 +323,7 @@ function options(): Opt[] {
     { group: "Go to", label: "Home", hint: "Studio", run: () => go("home") },
     { group: "Go to", label: "Generative", hint: `${S.genCount} projects`, run: () => openGenerative() },
     { group: "Go to", label: "Image", hint: `${S.imgCount} projects`, run: () => openImage() },
+    { group: "Go to", label: "Board", hint: S.boardCount === null ? "Your boards" : `${S.boardCount} boards`, run: () => openBoard() },
     { group: "Go to", label: "Contact Sheet", hint: S.csCount === null ? "Photo library (PC)" : `${S.csCount} photos`, run: () => openContactSheet() },
     { group: "Go to", label: "Sketchbook", hint: `${S.sketches.length} sketches`, run: () => go("sketchbook") },
     { group: "Go to", label: "Library", hint: `${S.lib.length} items`, run: () => go("library") },
@@ -361,6 +401,8 @@ app.addEventListener("click", async (e) => {
   else if (act === "open-gen") openGenerative();
   else if (act === "open-img") openImage();
   else if (act === "open-cs") openContactSheet();
+  else if (act === "open-board") { if (boardConn() || S.boardCount) openBoard(); else { go("settings"); setTimeout(() => document.getElementById("b-id")?.scrollIntoView({ block: "center" }), 50); toast("Connect your board first: its address and the Access service token."); } }
+  else if (act === "board-off") { if (confirm("Remove the board connection from this device? Nothing on the board is deleted.")) { localStorage.removeItem("studio.board"); render(); } }
   else if (act === "open-work") { const w = S.works[+b.dataset.i!]; if (w) openWork(w); }
   else if (act === "open-sketch") openSketch(b.dataset.id!);
   else if (act === "sk-new") createSketch(b.dataset.v!);
@@ -442,6 +484,14 @@ app.addEventListener("submit", async (e) => {
     await inbox.save(m ? { id: newId(), kind: "link", created: Date.now(), updated: Date.now(), url: m[1], text: m[2].trim(), device: device() } : { id: newId(), kind: "note", created: Date.now(), updated: Date.now(), text, device: device() });
     await refresh(); loadPending(); toast("Added to the Inbox.");
   }
+  if (f.dataset.form === "board") {
+    const d = new FormData(f); const old = boardConn(); const out = f.querySelector("[data-btest]")!;
+    const c: BoardConn = { url: String(d.get("url") || "").trim().replace(/\/+$/, ""), id: String(d.get("id") || "").trim(), secret: String(d.get("secret") || "").trim() || old?.secret || "" };
+    if (!c.url || !c.id || !c.secret) { out.textContent = "The address, Client ID and Client secret are all needed."; return; }
+    out.textContent = "Testing…";
+    try { out.textContent = await testBoard(c); localStorage.setItem("studio.board", JSON.stringify(c)); toast("Board connected on this device."); }
+    catch (err) { out.textContent = (err as Error).message; }
+  }
   if (f.dataset.form === "sync") {
     const d = new FormData(f); const old = getConfig();
     const c: SyncConfig = { repo: String(d.get("repo")).trim(), branch: String(d.get("branch")).trim() || "main", token: String(d.get("token")).trim() || old?.token || "" };
@@ -474,5 +524,6 @@ window.addEventListener("focus", () => { if (S.view === "home" && !S.editing) { 
     navigator.serviceWorker.register("./generative/sw.js", { scope: "./generative/" }).catch(() => {});
     navigator.serviceWorker.register("./image/sw.js", { scope: "./image/" }).catch(() => {});
     navigator.serviceWorker.register("./contact-sheet/sw.js", { scope: "./contact-sheet/" }).catch(() => {});
+    navigator.serviceWorker.register("./board/sw.js", { scope: "./board/" }).catch(() => {});
   }
 })();
