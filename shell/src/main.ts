@@ -87,9 +87,8 @@ function render() {
       <button class="btn primary" data-act="sync" data-sync>Sync</button>
     </header>
     <aside class="pn rail">
-      <div class="head"><span class="c">A</span><span class="t">Studio</span></div>
+      <button class="brand" data-act="go" data-v="home" ${S.view === "home" ? 'aria-current="page"' : ""} aria-label="APPLS Studio, home"><span class="w">APPLS<br>Studio</span><span class="s m">${S.view === "home" ? "Home" : "← Home"}</span></button>
       <nav aria-label="Modules">
-        <button class="item" data-act="go" data-v="home" ${S.view === "home" ? 'aria-current="page"' : ""}><span class="n">00</span><span>Home</span><span class="x"></span></button>
         <button class="item" data-act="open-gen"><span class="n">01</span><span>Generative</span><span class="x">${S.genCount}</span></button>
         <button class="item" data-act="open-img"><span class="n">02</span><span>Image</span><span class="x">${S.imgCount}</span></button>
         <button class="item" data-act="go" data-v="inbox" ${S.view === "inbox" ? 'aria-current="page"' : ""}><span class="n">03</span><span>Inbox</span><span class="x" data-inbox-count>${S.items.length}</span></button>
@@ -102,7 +101,7 @@ function render() {
         <div class="cell"><div class="m">Rev</div><div>1.0</div></div>
         <div class="cell"><div class="m">Sync</div><div data-pending-short>—</div></div>
         <div class="cell"><div class="m">Last</div><div>${clock(lastSync())}</div></div>
-      </div><div class="name">APPLS Studio</div></div>
+      </div></div>
     </aside>
     <main class="main" id="main" aria-label="${viewName[S.view]}">${S.view === "inbox" ? viewInbox() : S.view === "settings" ? viewSettings() : viewHome()}</main>
   </div></div>`;
@@ -160,7 +159,7 @@ function viewInbox() {
 }
 function viewSettings() {
   const c = getConfig() || { repo: "wojtkiewicz-michal/appls-projects", branch: "main", token: "" };
-  return `<section class="pn work span12">${head("A.99", "Settings")}
+  return `<section class="pn work span12">${head("99", "Settings")}
       <div class="body" style="max-width:860px">
         <span class="m">Sync with GitHub</span>
         <p class="t">One connection for everything in Studio: projects, variations, assets and the Inbox. It is the same connection Generative uses, so if Generative already syncs on this device, there is nothing to do here.</p>
