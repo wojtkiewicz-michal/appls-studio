@@ -1,14 +1,16 @@
 // Personal Project Dashboard: Cloudflare Worker
 // Serves the board app, stores board data in D1 (binding: DB) and images in R2 (binding: BUCKET).
-// Paste this whole file into the Worker editor in the Cloudflare dashboard. Build 202612141000.
+// Paste this whole file into the Worker editor in the Cloudflare dashboard. Build 202612141100.
 // 13 Dec 2026: APPLS Studio (wojtkiewicz-michal.github.io/appls-studio/board/) may call /api from its own address.
 // Access still guards everything: Studio sends a Cloudflare Access service token with each request.
 // 14 Dec 2026: Instagram publishing for Studio's Publish module. Account tokens are kept in D1 (table ig_accounts) and
 // never sent back to a browser. Pictures for a post are put in R2 under pub/<random>.jpg and served at /pub/<random>.jpg
 // for Instagram to fetch (that one path is the only thing Access lets through; see Studio's setup notes), then deleted.
 
-const VERSION = '202612141000';
-const IG = 'https://graph.instagram.com';
+const VERSION = '202612141100';
+// Two kinds of Meta token: Instagram Login (graph.instagram.com, Instagram User token) and Unified Login, which new apps
+// get (graph.facebook.com, Business Integration System User token, accounts from /me/assigned_instagram_accounts).
+const HOSTS = { instagram: 'https://graph.instagram.com', facebook: 'https://graph.facebook.com' };
 const IG_V = 'v25.0';
 // Addresses allowed to use the board's /api from the browser (add your custom domain here once it is live).
 const STUDIO_ORIGINS = ['https://wojtkiewicz-michal.github.io'];
@@ -127,22 +129,24 @@ let igReady = false;
 async function igSchema(db) {
   if (igReady) return;
   await db.prepare('CREATE TABLE IF NOT EXISTS ig_accounts (id TEXT PRIMARY KEY, username TEXT NOT NULL, token TEXT NOT NULL, expires INTEGER NOT NULL, refreshed INTEGER NOT NULL)').run();
+  try { await db.prepare("ALTER TABLE ig_accounts ADD COLUMN host TEXT NOT NULL DEFAULT 'instagram'").run(); } catch { /* already there */ }
   igReady = true;
 }
-async function igGet(path, params) {
-  const u = new URL(IG + path); for (const [k, v] of Object.entries(params)) u.searchParams.set(k, v);
+async function igGet(path, params, host = 'instagram') {
+  const u = new URL(HOSTS[host] + path); for (const [k, v] of Object.entries(params)) u.searchParams.set(k, v);
   const r = await fetch(u.toString()); const j = await r.json().catch(() => ({}));
   if (!r.ok || j.error) throw new Error((j.error && j.error.message) || 'Instagram answered ' + r.status);
   return j;
 }
-async function igPost(path, params) {
-  const r = await fetch(IG + path, { method: 'POST', body: new URLSearchParams(params) }); const j = await r.json().catch(() => ({}));
+async function igPost(path, params, host = 'instagram') {
+  const r = await fetch(HOSTS[host] + path, { method: 'POST', body: new URLSearchParams(params) }); const j = await r.json().catch(() => ({}));
   if (!r.ok || j.error) throw new Error((j.error && (j.error.error_user_msg || j.error.message)) || 'Instagram answered ' + r.status);
   return j;
 }
 // long-lived tokens last 60 days; refresh any that are over a day old and within 30 days of expiring
 async function igRefresh(env, row) {
   const day = 86400000;
+  if ((row.host || 'instagram') !== 'instagram') return row; // Unified Login tokens last as long as their configuration says
   if (Date.now() - row.refreshed < day || row.expires - Date.now() > 30 * day) return row;
   try {
     const j = await igGet('/refresh_access_token', { grant_type: 'ig_refresh_token', access_token: row.token });
@@ -169,13 +173,28 @@ async function instagram(req, env, url, p) {
     if (p === 'ig/accounts' && req.method === 'POST') {
       const { token } = await req.json();
       if (!token || typeof token !== 'string' || token.length < 20) return json({ error: 'Paste the account access token.' }, 400);
-      const me = await igGet('/me', { fields: 'user_id,username', access_token: token });
-      let tok = token, expires = Date.now() + 5184000000;
-      try { const j = await igGet('/refresh_access_token', { grant_type: 'ig_refresh_token', access_token: token }); tok = j.access_token; expires = Date.now() + (j.expires_in || 5184000) * 1000; } catch { /* a brand-new token cannot be refreshed for 24 h: keep it */ }
-      const id = String(me.user_id || me.id);
-      await env.DB.prepare('INSERT INTO ig_accounts (id, username, token, expires, refreshed) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(id) DO UPDATE SET username = excluded.username, token = excluded.token, expires = excluded.expires, refreshed = excluded.refreshed')
-        .bind(id, me.username || id, tok, expires, Date.now()).run();
-      return json({ ok: true, id, username: me.username, expires });
+      const found = []; let firstErr = '';
+      // Unified Login token (new apps): one token can cover several accounts
+      try {
+        const j = await igGet(`/${IG_V}/me/assigned_instagram_accounts`, { fields: 'id,username', access_token: token }, 'facebook');
+        for (const a of j.data || []) found.push({ id: String(a.id), username: a.username || String(a.id), host: 'facebook', token, expires: Date.now() + 3650 * 86400000 });
+        if (found.length) {
+          try { const d = await igGet('/debug_token', { input_token: token, access_token: token }, 'facebook'); const e = d.data && d.data.expires_at; if (e) for (const f of found) f.expires = e * 1000; } catch {}
+        }
+      } catch (e) { firstErr = String(e.message || e); }
+      // Instagram Login token (older apps)
+      if (!found.length) {
+        try {
+          const me = await igGet('/me', { fields: 'user_id,username', access_token: token });
+          let tok = token, expires = Date.now() + 5184000000;
+          try { const j = await igGet('/refresh_access_token', { grant_type: 'ig_refresh_token', access_token: token }); tok = j.access_token; expires = Date.now() + (j.expires_in || 5184000) * 1000; } catch { /* a brand-new token cannot be refreshed for 24 h: keep it */ }
+          found.push({ id: String(me.user_id || me.id), username: me.username, host: 'instagram', token: tok, expires });
+        } catch (e) { return json({ error: 'Meta did not accept the token' + (firstErr ? ` (${firstErr})` : ` (${e.message})`) + '.' }, 400); }
+      }
+      for (const f of found)
+        await env.DB.prepare('INSERT INTO ig_accounts (id, username, token, expires, refreshed, host) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(id) DO UPDATE SET username = excluded.username, token = excluded.token, expires = excluded.expires, refreshed = excluded.refreshed, host = excluded.host')
+          .bind(f.id, f.username || f.id, f.token, f.expires, Date.now(), f.host).run();
+      return json({ ok: true, id: found[0].id, username: found.map((f) => f.username).join(', @'), expires: found[0].expires, accounts: found.length });
     }
     if (p.startsWith('ig/accounts/') && req.method === 'DELETE') {
       await env.DB.prepare('DELETE FROM ig_accounts WHERE id = ?1').bind(decodeURIComponent(p.slice(12))).run();
@@ -196,26 +215,26 @@ async function instagram(req, env, url, p) {
         keys.push(key);
       }
       if (keys.length === 1) {
-        const c = await igPost(`/${IG_V}/${acc.id}/media`, { image_url: `${origin}/${keys[0]}`, caption, access_token: acc.token });
+        const c = await igPost(`/${IG_V}/${acc.id}/media`, { image_url: `${origin}/${keys[0]}`, caption, access_token: acc.token }, acc.host);
         return json({ container: c.id, keys });
       }
-      for (const k of keys) ids.push((await igPost(`/${IG_V}/${acc.id}/media`, { image_url: `${origin}/${k}`, is_carousel_item: 'true', access_token: acc.token })).id);
-      const c = await igPost(`/${IG_V}/${acc.id}/media`, { media_type: 'CAROUSEL', children: ids.join(','), caption, access_token: acc.token });
+      for (const k of keys) ids.push((await igPost(`/${IG_V}/${acc.id}/media`, { image_url: `${origin}/${k}`, is_carousel_item: 'true', access_token: acc.token }, acc.host)).id);
+      const c = await igPost(`/${IG_V}/${acc.id}/media`, { media_type: 'CAROUSEL', children: ids.join(','), caption, access_token: acc.token }, acc.host);
       return json({ container: c.id, keys });
     }
     // 2. is it ready?
     if (p === 'ig/status' && req.method === 'GET') {
       const acc = await igAccount(env, url.searchParams.get('account'));
-      const j = await igGet('/' + encodeURIComponent(url.searchParams.get('container') || ''), { fields: 'status_code,status', access_token: acc.token });
+      const j = await igGet(`/${IG_V}/` + encodeURIComponent(url.searchParams.get('container') || ''), { fields: 'status_code,status', access_token: acc.token }, acc.host);
       return json({ status: j.status_code, detail: j.status || '' });
     }
     // 3. publish, then remove the public copies
     if (p === 'ig/publish' && req.method === 'POST') {
       const b = await req.json();
       const acc = await igAccount(env, b.account);
-      const m = await igPost(`/${IG_V}/${acc.id}/media_publish`, { creation_id: String(b.container), access_token: acc.token });
+      const m = await igPost(`/${IG_V}/${acc.id}/media_publish`, { creation_id: String(b.container), access_token: acc.token }, acc.host);
       let permalink = '';
-      try { permalink = (await igGet('/' + m.id, { fields: 'permalink', access_token: acc.token })).permalink || ''; } catch {}
+      try { permalink = (await igGet(`/${IG_V}/` + m.id, { fields: 'permalink', access_token: acc.token }, acc.host)).permalink || ''; } catch {}
       if (env.BUCKET) for (const k of (b.keys || [])) if (/^pub\/[a-f0-9]{32}\.jpg$/.test(k)) { try { await env.BUCKET.delete(k); } catch {} }
       return json({ ok: true, id: m.id, permalink });
     }
