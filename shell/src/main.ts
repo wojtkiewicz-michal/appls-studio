@@ -9,18 +9,22 @@ import { store as imgStore } from "../../apps/image/src/store";
 import { tagOf as imgTag } from "../../apps/image/src/project";
 import { inbox, preparePhoto, device, newId, type InboxItem } from "./inbox";
 import { syncCollection, pending as pendingColl } from "./collections";
+import { STORES } from "./db";
 import { sketches, newSketch, mountEditor, PAGES, pageLabel, sketchTitle, type Sketch } from "./sketch";
 import { library, viewLibrary, blank, type LibItem, type LibKind, type LibTab, type Builtins } from "./library";
 import { builtinPalettes, builtinPens, builtinTools } from "./builtins";
 import { mountWheel, presetWheel } from "./wheel";
+import { mountEditions, editions } from "./editions";
+import { mountPlotLog, plots } from "./plotlog";
+import { mountPublish, posts } from "./publish";
 
 declare const __BUILD__: string;
 const VERSION = "1.0 · " + __BUILD__;
 const app = document.getElementById("app")!;
 applyTheme();
 
-type View = "home" | "inbox" | "settings" | "sketchbook" | "library";
-const VIEWS: View[] = ["home", "inbox", "settings", "sketchbook", "library"];
+type View = "home" | "inbox" | "settings" | "sketchbook" | "library" | "editions" | "plotlog" | "publish";
+const VIEWS: View[] = ["home", "inbox", "settings", "sketchbook", "library", "editions", "plotlog", "publish"];
 interface Work { module: "generative" | "image" | "sketchbook"; id: string; name: string; updated: number; thumb?: string }
 const S = {
   view: (location.hash.replace("#", "") as View) || "home",
@@ -29,7 +33,7 @@ const S = {
   libTab: (localStorage.getItem("studio.libTab") as LibTab) || "palette",
   built: { palettes: builtinPalettes(), pens: [], tools: builtinTools() } as Builtins,
   editing: null as string | null, unmount: null as null | (() => void),
-  pending: null as number | null, boardCount: null as number | null,
+  pending: null as number | null, boardCount: null as number | null, mods: { editions: 0, plots: 0, posts: 0 },
   syncing: false,
   storage: "" as string, persisted: false,
 };
@@ -64,6 +68,8 @@ function openImage(id?: string) {
   else localStorage.setItem("applsimg.mode", "gallery");
   location.href = "./image/";
 }
+async function countMods() { const [e, p, q] = await Promise.all([editions.list(), plots.list(), posts.list()]); return { editions: e.length, plots: p.length, posts: q.length }; }
+function updateModCounts(m: { editions: number; plots: number; posts: number }) { S.mods = m; for (const [k, v] of Object.entries(m)) { const el = document.querySelector(`[data-mc="${k}"]`); if (el) el.textContent = String(v); } }
 function openContactSheet() { location.href = "./contact-sheet/"; }
 function openBoard() { location.href = "./board/"; }
 /** Board connection on this device: the Worker's address and the Cloudflare Access service token. */
@@ -118,7 +124,7 @@ function openSketch(id: string) { location.hash = "#sketch/" + id; }
 // ---------------------------------------------------------------- data
 async function loadData() {
   const [gen, img, items, sks, lib] = await Promise.all([genStore.list().catch(() => []), imgStore.list().catch(() => []), inbox.list().catch(() => []), sketches.list().catch(() => []), library.list().catch(() => [])]);
-  S.genCount = gen.length; S.imgCount = img.length; S.items = items; S.sketches = sks; S.lib = lib; S.csCount = await contactSheetCount(); S.boardCount = await boardCount();
+  S.genCount = gen.length; S.imgCount = img.length; S.items = items; S.sketches = sks; S.lib = lib; S.csCount = await contactSheetCount(); S.boardCount = await boardCount(); S.mods = await countMods();
   S.built.pens = await builtinPens().catch(() => []);
   S.works = [
     ...gen.map((p) => ({ module: "generative" as const, id: p.id, name: genName(p), updated: p.updated, thumb: p.thumb })),
@@ -131,16 +137,15 @@ async function loadData() {
   } catch { /* not available */ }
 }
 async function loadPending() {
-  try { S.pending = getConfig() ? (await pendingCount()) + (await pendingColl("inbox")) + (await pendingColl("sketches")) + (await pendingColl("library")) : null; } catch { S.pending = null; }
+  try { S.pending = getConfig() ? (await pendingCount()) + (await Promise.all(STORES.map((n) => pendingColl(n)))).reduce((a, b) => a + b, 0) : null; } catch { S.pending = null; }
   updateCounters();
 }
 
 // ---------------------------------------------------------------- render
-const viewName: Record<View, string> = { home: "Home", inbox: "Inbox", settings: "Settings", sketchbook: "Sketchbook", library: "Library" };
+const viewName: Record<View, string> = { home: "Home", inbox: "Inbox", settings: "Settings", sketchbook: "Sketchbook", library: "Library", editions: "Editions", plotlog: "Plot log", publish: "Publish" };
 function render(): void {
   if (S.editing) return renderEditor();
   if (S.unmount) { S.unmount(); S.unmount = null; }
-  const later = [["Editions", "R3"], ["Plot log", "R3"], ["Publish", "R3"]];
   app.innerHTML = `<div class="sheet"><div class="layout">
     <header class="top">
       <button class="search" data-act="palette" aria-label="Search or run a command">${icon.search}<span>Search everything or type a command</span><span class="m" style="margin-left:auto">⌘K</span></button>
@@ -158,8 +163,9 @@ function render(): void {
         <button class="item" data-act="go" data-v="sketchbook" ${S.view === "sketchbook" ? 'aria-current="page"' : ""}><span class="n">05</span><span>Sketchbook</span><span class="x">${S.sketches.length}</span></button>
         <button class="item" data-act="go" data-v="library" ${S.view === "library" ? 'aria-current="page"' : ""}><span class="n">06</span><span>Library</span><span class="x">${S.lib.length}</span></button>
         <button class="item" data-act="open-board"><span class="n">07</span><span>Board</span><span class="x">${S.boardCount ?? (boardConn() ? "–" : "Set up")}</span></button>
-        <div class="group m muted">Coming</div>
-        ${later.map(([n, r], i) => `<div class="item later" aria-disabled="true"><span class="n">${pad(i + 8)}</span><span>${n}</span><span class="x">${r}</span></div>`).join("")}
+        <button class="item" data-act="go" data-v="editions" ${S.view === "editions" ? 'aria-current="page"' : ""}><span class="n">08</span><span>Editions</span><span class="x" data-mc="editions">${S.mods.editions}</span></button>
+        <button class="item" data-act="go" data-v="plotlog" ${S.view === "plotlog" ? 'aria-current="page"' : ""}><span class="n">09</span><span>Plot log</span><span class="x" data-mc="plots">${S.mods.plots}</span></button>
+        <button class="item" data-act="go" data-v="publish" ${S.view === "publish" ? 'aria-current="page"' : ""}><span class="n">10</span><span>Publish</span><span class="x" data-mc="posts">${S.mods.posts}</span></button>
         <button class="item" data-act="go" data-v="settings" ${S.view === "settings" ? 'aria-current="page"' : ""}><span class="n">99</span><span>Settings</span><span class="x"></span></button>
       </nav>
       <div class="tblock"><div class="cells">
@@ -169,9 +175,11 @@ function render(): void {
         <div class="cell"><div class="m">Last</div><div>${clock(lastSync())}</div></div>
       </div></div>
     </aside>
-    <main class="main" id="main" aria-label="${viewName[S.view]}">${S.view === "inbox" ? viewInbox() : S.view === "settings" ? viewSettings() : S.view === "sketchbook" ? viewSketchbook() : S.view === "library" ? viewLibrary(S.lib, S.libTab, S.built) : viewHome()}</main>
+    <main class="main" id="main" aria-label="${viewName[S.view]}">${S.view === "inbox" ? viewInbox() : S.view === "settings" ? viewSettings() : S.view === "sketchbook" ? viewSketchbook() : S.view === "library" ? viewLibrary(S.lib, S.libTab, S.built) : S.view === "editions" || S.view === "plotlog" || S.view === "publish" ? '<div class="mod-host"></div>' : viewHome()}</main>
   </div></div>`;
   updateCounters();
+  const mh = app.querySelector<HTMLElement>(".mod-host");
+  if (mh) { const mc = { toast, changed: () => { loadPending(); countMods().then(updateModCounts); } }; (S.view === "editions" ? mountEditions : S.view === "plotlog" ? mountPlotLog : mountPublish)(mh, mc); }
   const wh = app.querySelector<HTMLElement>(".wheel-host");
   if (wh) mountWheel(wh, { palettes: allPalettes(), toast, save: async (name, colors, rule) => { const t = Date.now(); await library.save({ id: newId(), created: t, updated: t, kind: "palette", name, colors, rule }); S.lib = await library.list(); loadPending(); } });
 }
@@ -268,7 +276,7 @@ function viewSettings() {
         <span class="m" style="margin-top:12px">Install</span>
         <p class="t">iPad: open Studio in Safari, Share › Add to Home Screen. PC: the install icon at the right of Chrome's or Edge's address bar. Once installed, Studio and its modules open offline.</p>
         <span class="m" style="margin-top:12px">About</span>
-        <p class="t">APPLS Studio ${esc(VERSION)}. Modules: Generative, Image, Contact Sheet, Sketchbook, Library (photo library; needs Chrome or Edge on the PC for folder access). Board (your Cloudflare boards). Coming: Editions, Plot log and Publish to the website and Instagram (release 3).</p>
+        <p class="t">APPLS Studio ${esc(VERSION)}. Modules: Generative, Image, Contact Sheet (photo library; needs Chrome or Edge on the PC for folder access), Inbox, Sketchbook, Library, Board (your Cloudflare boards), Editions, Plot log and Publish (website and Instagram).</p>
       </div></section>`;
 }
 
@@ -303,7 +311,9 @@ async function syncNow() {
   S.syncing = true; updateCounters();
   try {
     const r = await syncAll(c);
-    const ib = await syncCollection("inbox"); const sk = await syncCollection("sketches"); const lb = await syncCollection("library");
+    const reps: Awaited<ReturnType<typeof syncCollection>>[] = []; for (const n of STORES) reps.push(await syncCollection(n));
+    const sum = (k: "sent" | "received" | "copies") => reps.reduce((t, x) => t + x[k], 0);
+    const ib = { sent: sum("sent"), received: sum("received"), copies: sum("copies") }, sk = { sent: 0, received: 0, copies: 0 }, lb = sk;
     localStorage.setItem("appls.lastSync", String(Date.now()));
     const parts = [r.sent && `${r.sent} sent`, r.received && `${r.received} updated`, r.added && `${r.added} new`, r.removed && `${r.removed} removed`, ib.sent + sk.sent + lb.sent && `${ib.sent + sk.sent + lb.sent} items sent`, ib.received + sk.received + lb.received && `${ib.received + sk.received + lb.received} items received`].filter(Boolean);
     if (ib.copies + sk.copies + lb.copies) toast(`Changed on both devices: ${ib.copies + sk.copies + lb.copies} item(s) kept twice, marked “(other device)”.`, 8000);
