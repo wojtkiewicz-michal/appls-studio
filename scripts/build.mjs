@@ -8,6 +8,7 @@ run("node scripts/fonts.mjs");
 run("node shell/scripts/prebuild.mjs");
 run("npx tsc --noEmit -p shell");
 run("npx vite build shell --outDir ../dist --emptyOutDir");
+run("node scripts/contact-sheet.mjs");
 for (const m of ["generative", "image"]) {
   run(`node apps/${m}/scripts/prebuild.mjs`);
   run(`npx tsc --noEmit -p apps/${m}`);

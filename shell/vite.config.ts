@@ -19,7 +19,7 @@ self.addEventListener("fetch", (e) => {
   if (req.method !== "GET" || url.origin !== location.origin) return;
   const base = new URL("./", self.registration.scope).pathname;
   const rel = url.pathname.slice(base.length);
-  if (rel.startsWith("generative/") || rel.startsWith("image/")) return; // modules have their own worker
+  if (rel.startsWith("generative/") || rel.startsWith("image/") || rel.startsWith("contact-sheet/")) return; // modules have their own worker
   if (req.mode === "navigate") {
     e.respondWith(fetch(req).then((r) => { const copy = r.clone(); caches.open(CACHE).then((c) => c.put("./index.html", copy)); return r; }).catch(() => caches.match("./index.html")));
     return;

@@ -18,7 +18,7 @@ type View = "home" | "inbox" | "settings";
 interface Work { module: "generative" | "image"; id: string; name: string; updated: number; thumb?: string }
 const S = {
   view: (location.hash.replace("#", "") as View) || "home",
-  works: [] as Work[], genCount: 0, imgCount: 0,
+  works: [] as Work[], genCount: 0, imgCount: 0, csCount: null as number | null,
   items: [] as InboxItem[],
   pending: null as number | null,
   syncing: false,
@@ -55,12 +55,29 @@ function openImage(id?: string) {
   else localStorage.setItem("applsimg.mode", "gallery");
   location.href = "./image/";
 }
+function openContactSheet() { location.href = "./contact-sheet/"; }
+/** Photo count from Contact Sheet's own library on this device (null if it has not been opened here yet). */
+function contactSheetCount(): Promise<number | null> {
+  return new Promise((res) => {
+    try {
+      const r = indexedDB.open("contact-sheet");
+      r.onsuccess = () => {
+        const db = r.result;
+        if (!db.objectStoreNames.contains("photos")) { db.close(); return res(null); }
+        const c = db.transaction("photos").objectStore("photos").count();
+        c.onsuccess = () => { res(c.result); db.close(); }; c.onerror = () => { res(null); db.close(); };
+      };
+      r.onupgradeneeded = () => { /* not created yet: leave it to Contact Sheet */ r.transaction?.abort(); };
+      r.onerror = () => res(null);
+    } catch { res(null); }
+  });
+}
 const openWork = (w: Work) => (w.module === "generative" ? openGenerative(w.id) : openImage(w.id));
 
 // ---------------------------------------------------------------- data
 async function loadData() {
   const [gen, img, items] = await Promise.all([genStore.list().catch(() => []), imgStore.list().catch(() => []), inbox.list().catch(() => [])]);
-  S.genCount = gen.length; S.imgCount = img.length; S.items = items;
+  S.genCount = gen.length; S.imgCount = img.length; S.items = items; S.csCount = await contactSheetCount();
   S.works = [
     ...gen.map((p) => ({ module: "generative" as const, id: p.id, name: genName(p), updated: p.updated, thumb: p.thumb })),
     ...img.map((p) => ({ module: "image" as const, id: p.id, name: `${imgTag(p)} ${p.name}`, updated: p.updated, thumb: p.thumb })),
@@ -91,9 +108,10 @@ function render() {
       <nav aria-label="Modules">
         <button class="item" data-act="open-gen"><span class="n">01</span><span>Generative</span><span class="x">${S.genCount}</span></button>
         <button class="item" data-act="open-img"><span class="n">02</span><span>Image</span><span class="x">${S.imgCount}</span></button>
-        <button class="item" data-act="go" data-v="inbox" ${S.view === "inbox" ? 'aria-current="page"' : ""}><span class="n">03</span><span>Inbox</span><span class="x" data-inbox-count>${S.items.length}</span></button>
+        <button class="item" data-act="open-cs"><span class="n">03</span><span>Contact Sheet</span><span class="x">${S.csCount ?? "PC"}</span></button>
+        <button class="item" data-act="go" data-v="inbox" ${S.view === "inbox" ? 'aria-current="page"' : ""}><span class="n">04</span><span>Inbox</span><span class="x" data-inbox-count>${S.items.length}</span></button>
         <div class="group m muted">Coming</div>
-        ${later.map(([n, r], i) => `<div class="item later" aria-disabled="true"><span class="n">${pad(i + 4)}</span><span>${n}</span><span class="x">${r}</span></div>`).join("")}
+        ${later.map(([n, r], i) => `<div class="item later" aria-disabled="true"><span class="n">${pad(i + 5)}</span><span>${n}</span><span class="x">${r}</span></div>`).join("")}
         <button class="item" data-act="go" data-v="settings" ${S.view === "settings" ? 'aria-current="page"' : ""}><span class="n">99</span><span>Settings</span><span class="x"></span></button>
       </nav>
       <div class="tblock"><div class="cells">
@@ -174,7 +192,7 @@ function viewSettings() {
         <span class="m" style="margin-top:12px">Install</span>
         <p class="t">iPad: open Studio in Safari, Share › Add to Home Screen. PC: the install icon at the right of Chrome's or Edge's address bar. Once installed, Studio and its modules open offline.</p>
         <span class="m" style="margin-top:12px">About</span>
-        <p class="t">APPLS Studio ${esc(VERSION)}. Modules: Generative, Image. Coming: Sketchbook and Library (release 2); Board, Editions, Plot log and Publish to the website and Instagram (release 3).</p>
+        <p class="t">APPLS Studio ${esc(VERSION)}. Modules: Generative, Image, Contact Sheet (photo library; needs Chrome or Edge on the PC for folder access). Coming: Sketchbook and Library (release 2); Board, Editions, Plot log and Publish to the website and Instagram (release 3).</p>
       </div></section>`;
 }
 
@@ -221,6 +239,7 @@ function options(): Opt[] {
     { group: "Go to", label: "Home", hint: "Studio", run: () => go("home") },
     { group: "Go to", label: "Generative", hint: `${S.genCount} projects`, run: () => openGenerative() },
     { group: "Go to", label: "Image", hint: `${S.imgCount} projects`, run: () => openImage() },
+    { group: "Go to", label: "Contact Sheet", hint: S.csCount === null ? "Photo library (PC)" : `${S.csCount} photos`, run: () => openContactSheet() },
     { group: "Go to", label: "Inbox", hint: `${S.items.length} items`, run: () => go("inbox") },
     { group: "Go to", label: "Settings", hint: "Sync, theme, install", run: () => go("settings") },
     { group: "Actions", label: "Sync now", hint: "Projects and Inbox", run: () => syncNow() },
@@ -278,6 +297,7 @@ app.addEventListener("click", async (e) => {
   else if (act === "sync") syncNow();
   else if (act === "open-gen") openGenerative();
   else if (act === "open-img") openImage();
+  else if (act === "open-cs") openContactSheet();
   else if (act === "open-work") { const w = S.works[+b.dataset.i!]; if (w) openWork(w); }
   else if (act === "ib-delete") { if (confirm("Delete this item from the Inbox on all devices?")) { await inbox.remove(b.dataset.id!); await refresh(); loadPending(); } }
   else if (act === "ib-copy") { const it = S.items.find((i) => i.id === b.dataset.id); try { await navigator.clipboard.writeText(it?.url || it?.text || ""); toast("Copied."); } catch { toast("Copy is not allowed here; select the text instead."); } }
@@ -330,5 +350,6 @@ window.addEventListener("focus", () => { if (S.view === "home") { refresh(); loa
     navigator.serviceWorker.register("./sw.js").catch(() => {});
     navigator.serviceWorker.register("./generative/sw.js", { scope: "./generative/" }).catch(() => {});
     navigator.serviceWorker.register("./image/sw.js", { scope: "./image/" }).catch(() => {});
+    navigator.serviceWorker.register("./contact-sheet/sw.js", { scope: "./contact-sheet/" }).catch(() => {});
   }
 })();

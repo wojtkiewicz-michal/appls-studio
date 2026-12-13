@@ -25,8 +25,8 @@ a{color:inherit}
 /* blocks */
 .pn{display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden}
 .work{background:var(--work);border:1px solid var(--field)}
-.zone{background:var(--zone)}
-.zone2{background:var(--zone2)}
+.zone{background:var(--zone);border:1px solid var(--field)}
+.zone2{background:var(--zone2);border:1px solid var(--field)}
 .head{display:flex;align-items:stretch;height:48px;border-bottom:1px solid var(--field);flex:none}
 .head .c{width:60px;flex:none;display:flex;align-items:center;justify-content:center;border-right:1px solid var(--field);font-family:'IBM Plex Mono',monospace;font-size:15px;font-weight:500}
 .head .t{flex:1;min-width:0;display:flex;align-items:center;padding:0 16px;font-family:'IBM Plex Mono',monospace;font-size:15px;font-weight:500;text-transform:uppercase;letter-spacing:.06em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -44,10 +44,10 @@ a{color:inherit}
 .btn[disabled]{opacity:.5;cursor:default}
 
 /* top bar */
-.top{grid-column:1 / -1;display:flex;align-items:stretch;gap:0;background:var(--zone2)}
+.top{grid-column:1 / -1;display:flex;align-items:stretch;gap:0;background:var(--zone2);border:1px solid var(--field)}
 .search{flex:1;min-width:0;display:flex;align-items:center;gap:12px;padding:0 16px;border:0;background:transparent;cursor:text;text-align:left;color:var(--muted)}
 .search svg{flex:none}
-.top .btn{min-height:48px;border-width:0 0 0 1px;border-color:var(--hair);background:transparent}
+.top .btn{min-height:46px;border-width:0 0 0 1px;border-color:var(--hair);background:transparent}
 .top .btn:hover{background:var(--zone);border-color:var(--muted)}
 .top .btn.primary{background:var(--ink);color:var(--btnInk);border-color:var(--field)}
 
@@ -57,7 +57,7 @@ a{color:inherit}
 .brand .s{color:var(--muted)}
 .brand:hover{background:var(--zone2)}
 .brand[aria-current="page"] .s::before{content:"● ";font-size:9px;vertical-align:2px}
-.rail{background:var(--zone)}
+.rail{background:var(--zone);border:1px solid var(--field)}
 .rail nav{flex:1;overflow-y:auto;display:flex;flex-direction:column}
 .item{display:grid;grid-template-columns:36px 1fr auto;align-items:center;min-height:42px;padding:0 16px;text-decoration:none;color:var(--ink);border:0;border-bottom:1px solid var(--hair);background:transparent;text-align:left;cursor:pointer;width:100%}
 .item:hover{background:var(--zone2)}
