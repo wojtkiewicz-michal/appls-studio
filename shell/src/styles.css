@@ -102,7 +102,7 @@ a{color:inherit}
 /* fields */
 .field{display:flex;flex-direction:column;gap:6px}
 .field label{font-family:'IBM Plex Mono',monospace;font-size:11px;letter-spacing:.05em;text-transform:uppercase;color:var(--muted)}
-input:not([type=checkbox]):not([type=file]),textarea{border:1px solid var(--field);background:var(--work);padding:10px 12px;min-height:44px;font-size:15px;border-radius:0;-webkit-appearance:none;appearance:none;width:100%}
+input:not([type=checkbox]):not([type=file]):not([type=range]):not([type=color]),textarea{border:1px solid var(--field);background:var(--work);padding:10px 12px;min-height:44px;font-size:15px;border-radius:0;-webkit-appearance:none;appearance:none;width:100%}
 input:focus,textarea:focus{outline:none;border-color:var(--muted);box-shadow:0 0 0 1px var(--muted)}
 textarea{min-height:96px;resize:vertical;line-height:1.5}
 .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
@@ -145,3 +145,46 @@ textarea{min-height:96px;resize:vertical;line-height:1.5}
   .top .btn{flex:1;border-width:0 1px 0 0}
   .grid2{grid-template-columns:1fr}
 }
+
+/* Sketchbook editor (full screen) */
+.sk{position:fixed;inset:0;display:flex;flex-direction:column;background:var(--zone)}
+.sk-top{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 12px;background:var(--page);border-bottom:1px solid var(--field);padding-top:max(8px,env(safe-area-inset-top))}
+.sk-top .btn{min-height:40px;padding:0 12px}
+.sk-name{width:150px!important;min-height:40px!important;font-weight:600}
+.sk-seg{display:flex;border:1px solid var(--field)}
+.sk-seg button{min-height:40px;padding:0 12px;border:0;background:var(--page);cursor:pointer;font-size:14px}
+.sk-seg button+button{border-left:1px solid var(--field)}
+.sk-seg button[aria-pressed="true"]{background:var(--ink);color:var(--btnInk)}
+.sk-size{display:flex;align-items:center;gap:8px;color:var(--muted)}
+.sk-size input{width:96px;accent-color:var(--ink)}
+.sk-size [data-size]{min-width:52px}
+.sk-cols{display:flex;gap:4px;align-items:center}
+.sk-cols button{width:26px;height:26px;border:1px solid var(--field);cursor:pointer;padding:0}
+.sk-cols button[aria-pressed="true"]{outline:2px solid var(--ink);outline-offset:2px}
+.sk-cols input[type=color]{width:30px;height:30px;padding:0;border:1px solid var(--field);background:none}
+.sk-gap{flex:1}
+.sk-stage{flex:1;position:relative;overflow:hidden;touch-action:none;cursor:crosshair;background-color:var(--zone);
+  background-image:linear-gradient(var(--gmin) 1px,transparent 1px),linear-gradient(90deg,var(--gmin) 1px,transparent 1px);background-size:12px 12px}
+.sk-stage canvas{position:absolute;inset:0}
+.sk-status{display:flex;justify-content:space-between;gap:16px;padding:8px 12px calc(8px + env(safe-area-inset-bottom));background:var(--page);border-top:1px solid var(--field);color:var(--muted)}
+
+/* Library */
+.lib-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:16px}
+.lib-list.lib-pen,.lib-list.lib-reference{display:block}
+.lib-card{border:1px solid var(--field);background:var(--work);padding:12px;display:flex;flex-direction:column;gap:10px}
+.lib-card textarea{min-height:120px}
+.lib-card textarea.code{font-family:'IBM Plex Mono',monospace;font-size:13px;min-height:160px;white-space:pre}
+.sw-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.sw{position:relative;display:inline-flex}
+.sw input[type=color]{width:44px;height:44px;padding:0;border:1px solid var(--field);background:none;cursor:pointer}
+.sw .x{position:absolute;top:-8px;right:-8px;width:20px;height:20px;border:1px solid var(--field);background:var(--work);font-size:12px;line-height:1;cursor:pointer;padding:0;color:var(--muted)}
+.hexes{color:var(--muted);font-size:11px;word-break:break-all}
+.pen-table{display:flex;flex-direction:column;border:1px solid var(--field)}
+.pen-row{display:grid;grid-template-columns:56px 1.4fr 1fr 110px 150px auto;gap:8px;align-items:center;padding:8px 12px;border-bottom:1px solid var(--hair)}
+.pen-row:last-child{border-bottom:0}
+.pen-row.head{color:var(--muted);font-size:11px}
+.pen-row input[type=color]{width:44px;height:44px;padding:0;border:1px solid var(--field);background:none}
+.pen-row select{min-height:44px;border:1px solid var(--field);background:var(--work);padding:0 8px}
+.ref-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:16px}
+.ref-grid .tx input{min-height:36px;font-size:14px}
+@media (max-width:980px){.pen-row{grid-template-columns:48px 1fr 1fr;}.pen-row.head{display:none}}

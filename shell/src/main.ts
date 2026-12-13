@@ -7,19 +7,25 @@ import { fullName as genName } from "../../apps/generative/src/project";
 import { getConfig, setConfig, syncAll, pendingCount, testConfig, type SyncConfig } from "../../apps/generative/src/sync";
 import { store as imgStore } from "../../apps/image/src/store";
 import { tagOf as imgTag } from "../../apps/image/src/project";
-import { inbox, preparePhoto, syncInbox, pendingInbox, device, newId, type InboxItem } from "./inbox";
+import { inbox, preparePhoto, device, newId, type InboxItem } from "./inbox";
+import { syncCollection, pending as pendingColl } from "./collections";
+import { sketches, newSketch, mountEditor, PAGES, pageLabel, sketchTitle, type Sketch } from "./sketch";
+import { library, viewLibrary, blank, type LibItem, type LibKind } from "./library";
 
 declare const __BUILD__: string;
 const VERSION = "1.0 · " + __BUILD__;
 const app = document.getElementById("app")!;
 applyTheme();
 
-type View = "home" | "inbox" | "settings";
-interface Work { module: "generative" | "image"; id: string; name: string; updated: number; thumb?: string }
+type View = "home" | "inbox" | "settings" | "sketchbook" | "library";
+const VIEWS: View[] = ["home", "inbox", "settings", "sketchbook", "library"];
+interface Work { module: "generative" | "image" | "sketchbook"; id: string; name: string; updated: number; thumb?: string }
 const S = {
   view: (location.hash.replace("#", "") as View) || "home",
   works: [] as Work[], genCount: 0, imgCount: 0, csCount: null as number | null,
-  items: [] as InboxItem[],
+  items: [] as InboxItem[], sketches: [] as Sketch[], lib: [] as LibItem[],
+  libTab: (localStorage.getItem("studio.libTab") as LibKind) || "palette",
+  editing: null as string | null, unmount: null as null | (() => void),
   pending: null as number | null,
   syncing: false,
   storage: "" as string, persisted: false,
@@ -72,15 +78,18 @@ function contactSheetCount(): Promise<number | null> {
     } catch { res(null); }
   });
 }
-const openWork = (w: Work) => (w.module === "generative" ? openGenerative(w.id) : openImage(w.id));
+const openWork = (w: Work) => (w.module === "generative" ? openGenerative(w.id) : w.module === "image" ? openImage(w.id) : openSketch(w.id));
+const moduleName = { generative: "Generative", image: "Image", sketchbook: "Sketchbook" };
+function openSketch(id: string) { location.hash = "#sketch/" + id; }
 
 // ---------------------------------------------------------------- data
 async function loadData() {
-  const [gen, img, items] = await Promise.all([genStore.list().catch(() => []), imgStore.list().catch(() => []), inbox.list().catch(() => [])]);
-  S.genCount = gen.length; S.imgCount = img.length; S.items = items; S.csCount = await contactSheetCount();
+  const [gen, img, items, sks, lib] = await Promise.all([genStore.list().catch(() => []), imgStore.list().catch(() => []), inbox.list().catch(() => []), sketches.list().catch(() => []), library.list().catch(() => [])]);
+  S.genCount = gen.length; S.imgCount = img.length; S.items = items; S.sketches = sks; S.lib = lib; S.csCount = await contactSheetCount();
   S.works = [
     ...gen.map((p) => ({ module: "generative" as const, id: p.id, name: genName(p), updated: p.updated, thumb: p.thumb })),
     ...img.map((p) => ({ module: "image" as const, id: p.id, name: `${imgTag(p)} ${p.name}`, updated: p.updated, thumb: p.thumb })),
+    ...sks.map((k) => ({ module: "sketchbook" as const, id: k.id, name: sketchTitle(k), updated: k.updated, thumb: k.thumb })),
   ].sort((a, b) => b.updated - a.updated);
   try {
     const e = await navigator.storage?.estimate?.(); if (e?.usage !== undefined) S.storage = (e.usage / 1048576).toFixed(e.usage > 1048576 * 100 ? 0 : 1) + " MB";
@@ -88,14 +97,16 @@ async function loadData() {
   } catch { /* not available */ }
 }
 async function loadPending() {
-  try { S.pending = getConfig() ? (await pendingCount()) + (await pendingInbox()) : null; } catch { S.pending = null; }
+  try { S.pending = getConfig() ? (await pendingCount()) + (await pendingColl("inbox")) + (await pendingColl("sketches")) + (await pendingColl("library")) : null; } catch { S.pending = null; }
   updateCounters();
 }
 
 // ---------------------------------------------------------------- render
-const viewName = { home: "Home", inbox: "Inbox", settings: "Settings" };
-function render() {
-  const later = [["Sketchbook", "R2"], ["Library", "R2"], ["Board", "R3"], ["Editions", "R3"], ["Plot log", "R3"], ["Publish", "R3"]];
+const viewName: Record<View, string> = { home: "Home", inbox: "Inbox", settings: "Settings", sketchbook: "Sketchbook", library: "Library" };
+function render(): void {
+  if (S.editing) return renderEditor();
+  if (S.unmount) { S.unmount(); S.unmount = null; }
+  const later = [["Board", "R3"], ["Editions", "R3"], ["Plot log", "R3"], ["Publish", "R3"]];
   app.innerHTML = `<div class="sheet"><div class="layout">
     <header class="top">
       <button class="search" data-act="palette" aria-label="Search or run a command">${icon.search}<span>Search everything or type a command</span><span class="m" style="margin-left:auto">⌘K</span></button>
@@ -110,8 +121,10 @@ function render() {
         <button class="item" data-act="open-img"><span class="n">02</span><span>Image</span><span class="x">${S.imgCount}</span></button>
         <button class="item" data-act="open-cs"><span class="n">03</span><span>Contact Sheet</span><span class="x">${S.csCount ?? "PC"}</span></button>
         <button class="item" data-act="go" data-v="inbox" ${S.view === "inbox" ? 'aria-current="page"' : ""}><span class="n">04</span><span>Inbox</span><span class="x" data-inbox-count>${S.items.length}</span></button>
+        <button class="item" data-act="go" data-v="sketchbook" ${S.view === "sketchbook" ? 'aria-current="page"' : ""}><span class="n">05</span><span>Sketchbook</span><span class="x">${S.sketches.length}</span></button>
+        <button class="item" data-act="go" data-v="library" ${S.view === "library" ? 'aria-current="page"' : ""}><span class="n">06</span><span>Library</span><span class="x">${S.lib.length}</span></button>
         <div class="group m muted">Coming</div>
-        ${later.map(([n, r], i) => `<div class="item later" aria-disabled="true"><span class="n">${pad(i + 5)}</span><span>${n}</span><span class="x">${r}</span></div>`).join("")}
+        ${later.map(([n, r], i) => `<div class="item later" aria-disabled="true"><span class="n">${pad(i + 7)}</span><span>${n}</span><span class="x">${r}</span></div>`).join("")}
         <button class="item" data-act="go" data-v="settings" ${S.view === "settings" ? 'aria-current="page"' : ""}><span class="n">99</span><span>Settings</span><span class="x"></span></button>
       </nav>
       <div class="tblock"><div class="cells">
@@ -121,7 +134,7 @@ function render() {
         <div class="cell"><div class="m">Last</div><div>${clock(lastSync())}</div></div>
       </div></div>
     </aside>
-    <main class="main" id="main" aria-label="${viewName[S.view]}">${S.view === "inbox" ? viewInbox() : S.view === "settings" ? viewSettings() : viewHome()}</main>
+    <main class="main" id="main" aria-label="${viewName[S.view]}">${S.view === "inbox" ? viewInbox() : S.view === "settings" ? viewSettings() : S.view === "sketchbook" ? viewSketchbook() : S.view === "library" ? viewLibrary(S.lib, S.libTab) : viewHome()}</main>
   </div></div>`;
   updateCounters();
 }
@@ -137,13 +150,13 @@ function viewHome() {
   const works = S.works.slice(0, 8);
   const cards = works.map((w, i) => `<button class="card" data-act="open-work" data-i="${i}" aria-label="Open ${esc(w.name)}">
       <div class="img">${w.thumb ? `<img src="${esc(w.thumb)}" alt="">` : ""}</div>
-      <div class="cap"><span class="no">${pad(i + 1)}</span><div class="tx"><div>${esc(w.name)}</div><div class="m muted" style="font-size:11px;margin-top:2px">${w.module === "generative" ? "Generative" : "Image"} · ${ago(w.updated)}</div></div></div></button>`).join("");
+      <div class="cap"><span class="no">${pad(i + 1)}</span><div class="tx"><div>${esc(w.name)}</div><div class="m muted" style="font-size:11px;margin-top:2px">${moduleName[w.module]} · ${ago(w.updated)}</div></div></div></button>`).join("");
   const latest = S.items[0];
   const latestTxt = latest ? (latest.kind === "photo" ? "Latest: a photo" : latest.kind === "link" ? `Latest: ${esc(latest.url)}` : `Latest: ${esc((latest.text || "").slice(0, 80))}`) + ` · ${ago(latest.created)}` : "Nothing waiting.";
   const cfg = getConfig();
   return `<section class="pn work span12">${head("B.01", "Continue", greeting())}
-      ${cards ? `<div class="cards">${cards}</div>` : `<p class="empty">No projects on this device yet. Open Generative or Image to start one, or Sync to bring your projects from GitHub.</p>`}
-      <div class="row" style="padding:0 16px 20px"><button class="btn small" data-act="open-gen">All Generative projects</button><button class="btn small" data-act="open-img">All Image projects</button></div></section>
+      ${cards ? `<div class="cards">${cards}</div>` : `<p class="empty">No projects on this device yet. Start one in Generative, Image or Sketchbook, or Sync to bring your work from GitHub.</p>`}
+      <div class="row" style="padding:0 16px 20px"><button class="btn small" data-act="open-gen">All Generative projects</button><button class="btn small" data-act="open-img">All Image projects</button><button class="btn small" data-act="go" data-v="sketchbook">All sketches</button></div></section>
     <section class="pn zone span4">${head("C.01", "Inbox")}<div class="body">
       <div class="stat"><span class="v">${S.items.length}</span><span class="u">items to file</span></div><p class="t">${latestTxt}</p>
       <button class="link" data-act="go" data-v="inbox">Open inbox ↗</button></div></section>
@@ -163,17 +176,35 @@ function viewInbox() {
     const acts = [
       i.kind === "photo" ? `<button class="btn small" data-act="ib-download" data-id="${esc(i.id)}">Download</button>` : "",
       i.kind !== "photo" ? `<button class="btn small" data-act="ib-copy" data-id="${esc(i.id)}">Copy</button>` : "",
+      `<button class="btn small" data-act="ib-file" data-id="${esc(i.id)}">File to Library</button>`,
       `<button class="btn small danger" data-act="ib-delete" data-id="${esc(i.id)}">Delete</button>`,
     ].join("");
-    return `<div class="note">${img}<div class="tx"><span class="m muted" style="font-size:11px">${i.kind} · ${esc(i.device || "")} · ${ago(i.created)}${i.synced ? "" : " · not synced"}</span>${body}</div><div class="act">${acts}</div></div>`;
+    return `<div class="note">${img}<div class="tx"><span class="m muted" style="font-size:11px">${i.kind} · ${esc(i.device || "")} · ${ago(i.created)}${i.sha || i.synced ? "" : " · not synced"}</span>${body}</div><div class="act">${acts}</div></div>`;
   }).join("");
   return `<section class="pn work span12">${head("B.01", "Capture", "Photos, links and notes")}
       <div class="body"><div class="grid2">
         <div class="field"><span class="m muted">Photos</span><label class="drop" data-drop for="ib-photo">Drop photos here, or tap to choose or take one.<br><span class="m">Resized to 2400 px on this device</span></label><input id="ib-photo" type="file" accept="image/*" multiple hidden data-photo></div>
         <form class="field" data-form="note"><label for="ib-text">Note or link</label><textarea id="ib-text" name="text" placeholder="An idea, a reference, or paste a link"></textarea><div class="row"><button class="btn" type="submit">Add to Inbox</button></div></form>
       </div></div></section>
-    <section class="pn work span12">${head("B.02", "Inbox", `${S.items.length} items · filing into Library arrives in release 2`)}
+    <section class="pn work span12">${head("B.02", "Inbox", `${S.items.length} items · file each one into the Library`)}
       ${list ? `<div class="inbox-list">${list}</div>` : `<p class="empty">The Inbox is empty. Anything captured here on the iPad appears on the PC after a sync, and the other way round.</p>`}</section>`;
+}
+function viewSketchbook() {
+  const cards = S.sketches.map((k, i) => `<button class="card" data-act="open-sketch" data-id="${esc(k.id)}" aria-label="Open ${esc(k.name)}">
+      <div class="img" style="background:#FFFFFF">${k.thumb ? `<img src="${esc(k.thumb)}" alt="">` : ""}</div>
+      <div class="cap"><span class="no">${pad(i + 1)}</span><div class="tx"><div>${esc(sketchTitle(k))}</div><div class="m muted" style="font-size:11px;margin-top:2px">${esc(pageLabel(k))} · ${ago(k.updated)}</div></div></div></button>`).join("");
+  return `<section class="pn work span12">${head("S.01", "New sketch", "Apple Pencil, mouse or finger")}
+      <div class="body"><div class="row">${PAGES.map((p) => `<button class="btn" data-act="sk-new" data-v="${p.id}">${p.label}</button>`).join("")}</div>
+      <p class="t">Strokes are saved in millimetres: export a plottable SVG (one layer per colour), a 300 dpi PNG, or send a sketch into a Generative project as an SVG asset.</p></div></section>
+    <section class="pn work span12">${head("S.02", "Sketches", `${S.sketches.length}`)}
+      ${cards ? `<div class="cards">${cards}</div>` : `<p class="empty">No sketches yet.</p>`}</section>`;
+}
+function renderEditor(): void {
+  const sk = S.sketches.find((k) => k.id === S.editing);
+  if (!sk) { S.editing = null; history.replaceState(null, "", "#sketchbook"); S.view = "sketchbook"; return render(); }
+  if (S.unmount) return; // already open
+  const pal = S.lib.filter((i) => i.kind === "palette").flatMap((i) => i.colors || []);
+  S.unmount = mountEditor(app, sk, pal, toast, () => { history.replaceState(null, "", "#sketchbook"); S.editing = null; S.view = "sketchbook"; if (S.unmount) { S.unmount(); S.unmount = null; } refresh(); });
 }
 function viewSettings() {
   const c = getConfig() || { repo: "wojtkiewicz-michal/appls-projects", branch: "main", token: "" };
@@ -192,12 +223,15 @@ function viewSettings() {
         <span class="m" style="margin-top:12px">Install</span>
         <p class="t">iPad: open Studio in Safari, Share › Add to Home Screen. PC: the install icon at the right of Chrome's or Edge's address bar. Once installed, Studio and its modules open offline.</p>
         <span class="m" style="margin-top:12px">About</span>
-        <p class="t">APPLS Studio ${esc(VERSION)}. Modules: Generative, Image, Contact Sheet (photo library; needs Chrome or Edge on the PC for folder access). Coming: Sketchbook and Library (release 2); Board, Editions, Plot log and Publish to the website and Instagram (release 3).</p>
+        <p class="t">APPLS Studio ${esc(VERSION)}. Modules: Generative, Image, Contact Sheet, Sketchbook, Library (photo library; needs Chrome or Edge on the PC for folder access). Coming: Board, Editions, Plot log and Publish to the website and Instagram (release 3).</p>
       </div></section>`;
 }
 
 // ---------------------------------------------------------------- photos in the inbox list
 function fillBlobs() {
+  app.querySelectorAll<HTMLImageElement>("img[data-libimg]").forEach((im) => {
+    const it = S.lib.find((i) => i.id === im.dataset.libimg); if (it?.blob) { const u = URL.createObjectURL(it.blob); im.src = u; im.onload = () => URL.revokeObjectURL(u); }
+  });
   app.querySelectorAll<HTMLImageElement>("img[data-blob]").forEach((im) => {
     const it = S.items.find((i) => i.id === im.dataset.blob); if (it?.blob) { const u = URL.createObjectURL(it.blob); im.src = u; im.onload = () => URL.revokeObjectURL(u); }
   });
@@ -205,7 +239,7 @@ function fillBlobs() {
 async function addPhotos(files: FileList | File[]) {
   let n = 0; const fails: string[] = [];
   for (const f of [...files]) {
-    try { const p = await preparePhoto(f); await inbox.put({ id: newId(), kind: "photo", created: Date.now(), blob: p.blob, w: p.w, h: p.h, device: device() }); n++; }
+    try { const p = await preparePhoto(f); await inbox.save({ id: newId(), kind: "photo", created: Date.now(), updated: Date.now(), blob: p.blob, w: p.w, h: p.h, device: device() }); n++; }
     catch { fails.push(f.name); }
   }
   await refresh();
@@ -220,9 +254,10 @@ async function syncNow() {
   S.syncing = true; updateCounters();
   try {
     const r = await syncAll(c);
-    const ib = await syncInbox();
+    const ib = await syncCollection("inbox"); const sk = await syncCollection("sketches"); const lb = await syncCollection("library");
     localStorage.setItem("appls.lastSync", String(Date.now()));
-    const parts = [r.sent && `${r.sent} sent`, r.received && `${r.received} updated`, r.added && `${r.added} new`, r.removed && `${r.removed} removed`, ib.sent && `${ib.sent} inbox sent`, ib.received && `${ib.received} inbox received`].filter(Boolean);
+    const parts = [r.sent && `${r.sent} sent`, r.received && `${r.received} updated`, r.added && `${r.added} new`, r.removed && `${r.removed} removed`, ib.sent + sk.sent + lb.sent && `${ib.sent + sk.sent + lb.sent} items sent`, ib.received + sk.received + lb.received && `${ib.received + sk.received + lb.received} items received`].filter(Boolean);
+    if (ib.copies + sk.copies + lb.copies) toast(`Changed on both devices: ${ib.copies + sk.copies + lb.copies} item(s) kept twice, marked “(other device)”.`, 8000);
     toast(parts.length ? "Synced: " + parts.join(", ") + "." : "Everything was already up to date.");
     if (r.kept.length) toast(`Both devices changed ${r.kept.length} item(s); both versions were kept as variations.`, 8000);
   } catch (e) {
@@ -240,6 +275,11 @@ function options(): Opt[] {
     { group: "Go to", label: "Generative", hint: `${S.genCount} projects`, run: () => openGenerative() },
     { group: "Go to", label: "Image", hint: `${S.imgCount} projects`, run: () => openImage() },
     { group: "Go to", label: "Contact Sheet", hint: S.csCount === null ? "Photo library (PC)" : `${S.csCount} photos`, run: () => openContactSheet() },
+    { group: "Go to", label: "Sketchbook", hint: `${S.sketches.length} sketches`, run: () => go("sketchbook") },
+    { group: "Go to", label: "Library", hint: `${S.lib.length} items`, run: () => go("library") },
+    { group: "Actions", label: "New sketch, A4 portrait", hint: "Sketchbook", run: () => createSketch("a4p") },
+    { group: "Actions", label: "New sketch, A4 landscape", hint: "Sketchbook", run: () => createSketch("a4l") },
+    { group: "Actions", label: "New palette", hint: "Library", run: () => { S.libTab = "palette"; addLib("palette"); } },
     { group: "Go to", label: "Inbox", hint: `${S.items.length} items`, run: () => go("inbox") },
     { group: "Go to", label: "Settings", hint: "Sync, theme, install", run: () => go("settings") },
     { group: "Actions", label: "Sync now", hint: "Projects and Inbox", run: () => syncNow() },
@@ -249,7 +289,8 @@ function options(): Opt[] {
     { group: "Actions", label: "New Image project", hint: "Opens the project gallery", run: () => openImage() },
     { group: "Actions", label: getTheme() === "dark" ? "Switch to light" : "Switch to dark", hint: "Theme", run: () => toggleTheme() },
   ];
-  S.works.forEach((w) => o.push({ group: "Projects", label: w.name, hint: `${w.module === "generative" ? "Generative" : "Image"} · ${ago(w.updated)}`, run: () => openWork(w) }));
+  S.works.forEach((w) => o.push({ group: "Projects", label: w.name, hint: `${moduleName[w.module]} · ${ago(w.updated)}`, run: () => openWork(w) }));
+  S.lib.forEach((i) => o.push({ group: "Library", label: i.name || (i.text || "").slice(0, 60), hint: i.kind, run: () => { S.libTab = i.kind; localStorage.setItem("studio.libTab", i.kind); go("library"); } }));
   S.items.filter((i) => i.kind !== "photo").forEach((i) => o.push({ group: "Inbox", label: (i.url || i.text || "").slice(0, 90), hint: ago(i.created), run: () => go("inbox") }));
   return o;
 }
@@ -283,9 +324,19 @@ function openPalette() {
 }
 
 // ---------------------------------------------------------------- events
-function go(v: View) { S.view = v; history.replaceState(null, "", v === "home" ? "./" : "#" + v); render(); fillBlobs(); (document.getElementById("main") as HTMLElement | null)?.scrollTo(0, 0); }
+function go(v: View) { S.editing = null; S.view = v; history.replaceState(null, "", v === "home" ? "./" : "#" + v); render(); fillBlobs(); (document.getElementById("main") as HTMLElement | null)?.scrollTo(0, 0); }
 function toggleTheme() { setTheme(getTheme() === "dark" ? "light" : "dark"); render(); fillBlobs(); }
 async function refresh() { await loadData(); render(); fillBlobs(); }
+async function createSketch(page: string) { const k = await newSketch(page, S.sketches.length); await loadData(); openSketch(k.id); }
+async function addLib(kind: LibKind) { await library.save(blank(kind)); S.libTab = kind; localStorage.setItem("studio.libTab", kind); S.lib = await library.list(); go("library"); }
+const libSaveT = new Map<string, number>();
+function libSave(id: string) { clearTimeout(libSaveT.get(id)); libSaveT.set(id, window.setTimeout(async () => { const it = S.lib.find((i) => i.id === id); if (it) { await library.save(it); loadPending(); } }, 500)); }
+function routeFromHash() {
+  const h = location.hash.replace("#", "");
+  if (h.startsWith("sketch/")) { S.editing = h.slice(7); return; }
+  S.editing = null;
+  if (VIEWS.includes(h as View)) S.view = h as View;
+}
 
 app.addEventListener("click", async (e) => {
   const b = (e.target as HTMLElement).closest<HTMLElement>("[data-act]"); if (!b) return;
@@ -299,6 +350,32 @@ app.addEventListener("click", async (e) => {
   else if (act === "open-img") openImage();
   else if (act === "open-cs") openContactSheet();
   else if (act === "open-work") { const w = S.works[+b.dataset.i!]; if (w) openWork(w); }
+  else if (act === "open-sketch") openSketch(b.dataset.id!);
+  else if (act === "sk-new") createSketch(b.dataset.v!);
+  else if (act === "lib-tab") { S.libTab = b.dataset.v as LibKind; localStorage.setItem("studio.libTab", S.libTab); render(); fillBlobs(); }
+  else if (act === "lib-new") addLib(b.dataset.v as LibKind);
+  else if (act === "lib-del") { const it = S.lib.find((i) => i.id === b.dataset.id); if (it && confirm(`Delete “${it.name || it.kind}” from the Library on all devices?`)) { await library.remove(it.id); await refresh(); loadPending(); } }
+  else if (act === "lib-col-add" || act === "lib-col-del") {
+    const it = S.lib.find((i) => i.id === b.dataset.id); if (!it) return;
+    it.colors = it.colors || [];
+    if (act === "lib-col-add") it.colors.push(it.colors[it.colors.length - 1] || "#1C1C1B"); else it.colors.splice(+b.dataset.n!, 1);
+    await library.save(it); render(); loadPending();
+  }
+  else if (act === "lib-copy") {
+    const it = S.lib.find((i) => i.id === b.dataset.id); if (!it) return;
+    const text = b.dataset.what === "palette" ? `[${(it.colors || []).map((c) => `'${c}'`).join(", ")}]` : it.code || "";
+    try { await navigator.clipboard.writeText(text); toast("Copied."); } catch { toast("Copy is not allowed here; select the text instead."); }
+  }
+  else if (act === "lib-download") { const it = S.lib.find((i) => i.id === b.dataset.id); if (it?.blob) { const a = document.createElement("a"); a.href = URL.createObjectURL(it.blob); a.download = `${(it.name || "reference").replace(/[^A-Za-z0-9 ._-]+/g, "")}.jpg`; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000); } }
+  else if (act === "ib-file") {
+    const it = S.items.find((i) => i.id === b.dataset.id); if (!it) return;
+    const t = Date.now(); const base = { id: newId(), created: t, updated: t };
+    const rec: LibItem = it.kind === "photo" ? { ...base, kind: "reference", name: it.text || `Photo from ${it.device || "Inbox"}`, blob: it.blob, w: it.w, h: it.h, tags: "" }
+      : it.kind === "link" ? { ...base, kind: "reference", name: it.text || it.url || "Link", url: it.url, tags: "" }
+      : { ...base, kind: "note", name: (it.text || "Note").slice(0, 60), text: it.text };
+    await library.save(rec); await inbox.remove(it.id); await refresh(); loadPending();
+    toast(`Filed in the Library under ${rec.kind === "note" ? "Notes" : "References"}.`);
+  }
   else if (act === "ib-delete") { if (confirm("Delete this item from the Inbox on all devices?")) { await inbox.remove(b.dataset.id!); await refresh(); loadPending(); } }
   else if (act === "ib-copy") { const it = S.items.find((i) => i.id === b.dataset.id); try { await navigator.clipboard.writeText(it?.url || it?.text || ""); toast("Copied."); } catch { toast("Copy is not allowed here; select the text instead."); } }
   else if (act === "ib-download") {
@@ -309,13 +386,33 @@ app.addEventListener("click", async (e) => {
   }
   else if (act === "sync-off") { if (confirm("Turn off sync on this device? Nothing is deleted, here or on GitHub.")) { setConfig(null); render(); loadPending(); } }
 });
-app.addEventListener("change", (e) => { const t = e.target as HTMLInputElement; if (t.matches("[data-photo]") && t.files?.length) { addPhotos(t.files); t.value = ""; } });
+app.addEventListener("change", async (e) => {
+  const t = e.target as HTMLInputElement;
+  if (t.matches("[data-photo]") && t.files?.length) { addPhotos(t.files); t.value = ""; }
+  if (t.matches("[data-libup]") && t.files?.length) {
+    for (const f of [...t.files]) { try { const p = await preparePhoto(f); const n = Date.now(); await library.save({ id: newId(), created: n, updated: n, kind: "reference", name: f.name.replace(/\.[^.]+$/, ""), blob: p.blob, w: p.w, h: p.h, tags: "" }); } catch { toast(`Could not read ${f.name}.`); } }
+    t.value = ""; await refresh(); loadPending();
+  }
+  if (t.matches("select[data-lib]")) libField(t);
+});
+function libField(t: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement) {
+  const it = S.lib.find((i) => i.id === t.dataset.lib) as unknown as Record<string, unknown> | undefined; if (!it) return;
+  const field = t.dataset.field!;
+  if (field.startsWith("colors.")) { (it.colors as string[])[+field.slice(7)] = t.value.toUpperCase(); const h = t.closest(".lib-card")?.querySelector(".hexes"); if (h) h.textContent = (it.colors as string[]).join("  "); }
+  else it[field] = field === "width" ? Number(t.value) : t.value;
+  libSave(t.dataset.lib!);
+}
+app.addEventListener("input", (e) => { const t = e.target as HTMLInputElement; if (t.dataset.lib) libField(t); });
 app.addEventListener("submit", async (e) => {
   e.preventDefault(); const f = e.target as HTMLFormElement;
+  if (f.dataset.form === "lib-link") {
+    const url = String(new FormData(f).get("url") || "").trim(); if (!url) return;
+    const n = Date.now(); await library.save({ id: newId(), created: n, updated: n, kind: "reference", name: url.replace(/^https?:\/\//, "").slice(0, 60), url, tags: "" }); await refresh(); loadPending();
+  }
   if (f.dataset.form === "note") {
     const text = String(new FormData(f).get("text") || "").trim(); if (!text) return;
     const m = text.match(/^(https?:\/\/\S+)\s*([\s\S]*)$/);
-    await inbox.put(m ? { id: newId(), kind: "link", created: Date.now(), url: m[1], text: m[2].trim(), device: device() } : { id: newId(), kind: "note", created: Date.now(), text, device: device() });
+    await inbox.save(m ? { id: newId(), kind: "link", created: Date.now(), updated: Date.now(), url: m[1], text: m[2].trim(), device: device() } : { id: newId(), kind: "note", created: Date.now(), updated: Date.now(), text, device: device() });
     await refresh(); loadPending(); toast("Added to the Inbox.");
   }
   if (f.dataset.form === "sync") {
@@ -333,16 +430,15 @@ app.addEventListener("dragleave", (e) => { (e.target as HTMLElement).closest("[d
 app.addEventListener("drop", (e) => { const d = (e.target as HTMLElement).closest("[data-drop]"); if (d && e.dataTransfer?.files.length) { e.preventDefault(); d.classList.remove("over"); addPhotos(e.dataTransfer.files); } });
 document.addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); openPalette(); }
-  else if (e.key === "/" && !(e.target as HTMLElement).closest("input, textarea")) { e.preventDefault(); openPalette(); }
+  else if (e.key === "/" && !S.editing && !(e.target as HTMLElement).closest("input, textarea")) { e.preventDefault(); openPalette(); }
 });
-window.addEventListener("hashchange", () => { const v = location.hash.replace("#", "") as View; if (["home", "inbox", "settings"].includes(v) && v !== S.view) go(v); });
-window.addEventListener("focus", () => { if (S.view === "home") { refresh(); loadPending(); } });
+window.addEventListener("hashchange", async () => { const was = S.editing; routeFromHash(); if (S.editing && S.editing !== was) { await loadData(); render(); } else if (!S.editing) { render(); fillBlobs(); } });
+window.addEventListener("focus", () => { if (S.view === "home" && !S.editing) { refresh(); loadPending(); } });
 
 // ---------------------------------------------------------------- start
 (async () => {
-  if (!["home", "inbox", "settings"].includes(S.view)) S.view = "home";
-  render();
-  await refresh();
+  routeFromHash(); if (!VIEWS.includes(S.view)) S.view = "home";
+  await loadData(); render(); fillBlobs();
   loadPending();
   try { await navigator.storage?.persist?.(); } catch { /* fine */ }
   if ("serviceWorker" in navigator && import.meta.env.PROD) {
