@@ -248,7 +248,7 @@ export function mountPublish(host: HTMLElement, ctx: ModCtx) {
       catch (e) { ctx.toast((e as Error).message, 8000); }
     }
     if (f.dataset.x === "acc-form") {
-      const token = String(d.get("token")).trim(); if (!token) return;
+      const token = String(d.get("token")).replace(/[\s"'`]+/g, ""); if (!token) return;
       try { const r = await worker<{ username: string }>("ig/accounts", { method: "POST", body: { token } }); ctx.toast(`@${r.username} connected.`); f.reset(); loadTargets(); }
       catch (e) { ctx.toast((e as Error).message, 9000); }
     }

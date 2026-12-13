@@ -1,13 +1,13 @@
 // Personal Project Dashboard: Cloudflare Worker
 // Serves the board app, stores board data in D1 (binding: DB) and images in R2 (binding: BUCKET).
-// Paste this whole file into the Worker editor in the Cloudflare dashboard. Build 202612141100.
+// Paste this whole file into the Worker editor in the Cloudflare dashboard. Build 202612141200.
 // 13 Dec 2026: APPLS Studio (wojtkiewicz-michal.github.io/appls-studio/board/) may call /api from its own address.
 // Access still guards everything: Studio sends a Cloudflare Access service token with each request.
 // 14 Dec 2026: Instagram publishing for Studio's Publish module. Account tokens are kept in D1 (table ig_accounts) and
 // never sent back to a browser. Pictures for a post are put in R2 under pub/<random>.jpg and served at /pub/<random>.jpg
 // for Instagram to fetch (that one path is the only thing Access lets through; see Studio's setup notes), then deleted.
 
-const VERSION = '202612141100';
+const VERSION = '202612141200';
 // Two kinds of Meta token: Instagram Login (graph.instagram.com, Instagram User token) and Unified Login, which new apps
 // get (graph.facebook.com, Business Integration System User token, accounts from /me/assigned_instagram_accounts).
 const HOSTS = { instagram: 'https://graph.instagram.com', facebook: 'https://graph.facebook.com' };
@@ -171,7 +171,7 @@ async function instagram(req, env, url, p) {
       return json({ accounts: out });
     }
     if (p === 'ig/accounts' && req.method === 'POST') {
-      const { token } = await req.json();
+      const token = String((await req.json()).token || '').replace(/[\s"'`]+/g, '');
       if (!token || typeof token !== 'string' || token.length < 20) return json({ error: 'Paste the account access token.' }, 400);
       const found = []; let firstErr = '';
       // Unified Login token (new apps): one token can cover several accounts
@@ -189,7 +189,7 @@ async function instagram(req, env, url, p) {
           let tok = token, expires = Date.now() + 5184000000;
           try { const j = await igGet('/refresh_access_token', { grant_type: 'ig_refresh_token', access_token: token }); tok = j.access_token; expires = Date.now() + (j.expires_in || 5184000) * 1000; } catch { /* a brand-new token cannot be refreshed for 24 h: keep it */ }
           found.push({ id: String(me.user_id || me.id), username: me.username, host: 'instagram', token: tok, expires });
-        } catch (e) { return json({ error: 'Meta did not accept the token' + (firstErr ? ` (${firstErr})` : ` (${e.message})`) + '.' }, 400); }
+        } catch (e) { return json({ error: `Meta did not accept the token (starts “${token.slice(0, 4)}”, ${token.length} characters). Unified login: ${firstErr || 'no accounts'}. Instagram login: ${e.message}` }, 400); }
       }
       for (const f of found)
         await env.DB.prepare('INSERT INTO ig_accounts (id, username, token, expires, refreshed, host) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(id) DO UPDATE SET username = excluded.username, token = excluded.token, expires = excluded.expires, refreshed = excluded.refreshed, host = excluded.host')
