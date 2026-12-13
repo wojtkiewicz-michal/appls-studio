@@ -5,7 +5,7 @@
 import { getConfig, type SyncConfig } from "../../apps/generative/src/sync";
 import { table, tombs, setTombs, newId, type Rec, type StoreName } from "./db";
 
-const FOLDER: Record<StoreName, string> = { inbox: "inbox", sketches: "sketches", library: "library", editions: "editions", plots: "plot-log", posts: "posts", media: "post-media" };
+const FOLDER: Record<StoreName, string> = { inbox: "inbox", sketches: "sketches", library: "library", editions: "editions", plots: "plot-log", posts: "posts", media: "post-media", gallery: "gallery", galleryfiles: "" };
 class NotFound extends Error {}
 async function api<T>(c: SyncConfig, path: string, init: RequestInit = {}): Promise<T> {
   const r = await fetch(`https://api.github.com/repos/${c.repo}${path}`, {

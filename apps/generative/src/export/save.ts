@@ -81,6 +81,7 @@ export interface Saved {
   path?: string; // when written to the folder
   blob?: Blob; // when kept in memory
   bytes: number;
+  read?: () => Promise<Blob>; // read a folder file back (for the Studio Gallery)
 }
 
 export interface Output {
@@ -103,7 +104,7 @@ export async function openOutput(dirs: string[], name: string, mime: string, use
       },
       finish: async () => {
         await w.close();
-        return { name, path: [root!.name, ...dirs, name].join("/"), bytes };
+        return { name, path: [root!.name, ...dirs, name].join("/"), bytes, read: () => fh.getFile() };
       },
       abort: async () => {
         await w.abort();

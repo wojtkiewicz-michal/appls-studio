@@ -4,20 +4,18 @@
 // sends it back; Studio reaches it with the same Access service token as the Board. Share… hands the pictures to any
 // app on the device (the share sheet), for anything else.
 import { table, newId, type Rec } from "./db";
-import { inbox, preparePhoto, type InboxItem } from "./inbox";
-import { sketches, toPng, type Sketch } from "./sketch";
-import type { Edition } from "./editions";
+import { preparePhoto } from "./inbox";
+import { gallery, fullFile, uploadPending } from "./gallery-store";
 import { esc, blobUrl, saver, pickFile, fmtDate, guarded, type ModCtx } from "./modkit";
 
 export interface Post extends Rec {
   title: string; caption: string; media: string[]; fit: "pad" | "crop";
   web: boolean; series: string; newSeries: string; ig: string[];
-  history: { at: number; target: string; ok: boolean; url?: string; note?: string }[];
+  history: { at: number; target: string; ok: boolean; url?: string; note?: string }[]; kind?: "feed" | "reel";
 }
-export interface Media extends Rec { post: string; name: string; w: number; h: number }
+export interface Media extends Rec { post: string; name: string; w: number; h: number; art?: string; video?: { key: string; uploaded: boolean; size: number } }
 export const posts = table<Post>("posts");
 const media = table<Media>("media");
-const eds = table<Edition>("editions");
 
 // ---------------------------------------------------------------- connections
 interface WebCfg { owner: string; repo: string; branch: string; token: string }
@@ -40,7 +38,7 @@ async function worker<T>(path: string, opts: { method?: string; body?: unknown }
   if (!r.ok || j.error) throw new Error(j.error || `The Worker answered ${r.status}.`);
   return j;
 }
-interface Series { id: string; name: string; year?: string; works: { id: string; file: string; thumb: string; w: number; h: number; caption: string; alt: string }[]; [k: string]: unknown }
+interface Series { id: string; name: string; year?: string; works: { id: string; file: string; thumb: string; w: number; h: number; caption: string; alt: string; video?: string }[]; [k: string]: unknown }
 interface Site { site: Record<string, unknown>; series: Series[] }
 const b64 = (b: Blob) => new Promise<string>((res, rej) => { const f = new FileReader(); f.onload = () => res(String(f.result).split(",")[1]); f.onerror = rej; f.readAsDataURL(b); });
 const utf8 = (s: string) => new TextDecoder().decode(Uint8Array.from(atob(s.replace(/\n/g, "")), (c) => c.charCodeAt(0)));
@@ -64,14 +62,21 @@ async function toWebsite(p: Post, pics: Media[], log: (m: string) => void): Prom
       const tree: { path: string; mode: string; type: string; sha?: string; content?: string }[] = [];
       let n = 0;
       for (const m of pics) {
-        log(`Website: picture ${++n} of ${pics.length}…`);
+        log(`Website: ${m.video ? "video" : "picture"} ${++n} of ${pics.length}…`);
+        let vid: Blob | null = null;
+        if (m.video) {
+          const art = m.art ? await gallery.get(m.art) : undefined; vid = art ? await fullFile(art) : null;
+          if (!vid) throw new Error("The video file is not on this device and not in storage yet. Sync on the device that made it.");
+          if (vid.size > 50 * 1024 * 1024) throw new Error("That video is over 50 MB, too large for the website. Export a smaller one (1080 px).");
+        }
         const big = await preparePhoto(m.blob!, 2400), th = await preparePhoto(m.blob!, 800);
-        const id = "w" + Date.now().toString(36) + Math.random().toString(36).slice(2, 5), file = `images/${s.id}/${id}.jpg`, thumb = `images/${s.id}/${id}-t.jpg`;
-        for (const [path, blob] of [[file, big.blob], [thumb, th.blob]] as [string, Blob][]) {
+        const id = "w" + Date.now().toString(36) + Math.random().toString(36).slice(2, 5), file = `images/${s.id}/${id}.jpg`, thumb = `images/${s.id}/${id}-t.jpg`, video = `images/${s.id}/${id}.mp4`;
+        const files: [string, Blob][] = [[file, big.blob], [thumb, th.blob]]; if (vid) files.push([video, vid]);
+        for (const [path, blob] of files) {
           const bl = await gh<{ sha: string }>(c, "/git/blobs", { method: "POST", body: { content: await b64(blob), encoding: "base64" } });
           tree.push({ path, mode: "100644", type: "blob", sha: bl.sha });
         }
-        s.works.push({ id, file, thumb, w: big.w, h: big.h, caption: pics.length === 1 ? p.title : "", alt: p.title || s.name });
+        s.works.push({ id, file, thumb, w: m.w || big.w, h: m.h || big.h, caption: pics.length === 1 ? p.title : "", alt: p.title || s.name, ...(vid ? { video } : {}) });
       }
       tree.push({ path: "content/site.json", mode: "100644", type: "blob", content: JSON.stringify(site, null, 2) + "\n" });
       log("Website: publishing…");
@@ -86,11 +91,13 @@ async function toWebsite(p: Post, pics: Media[], log: (m: string) => void): Prom
 }
 
 /** Instagram takes JPEG between 4:5 and 1.91:1; a carousel uses the first picture's shape for all. */
-async function forInstagram(pics: Media[], fit: Post["fit"]): Promise<string[]> {
+async function forInstagram(pics: Media[], fit: Post["fit"]): Promise<({ image: string } | { video: string })[]> {
   const clampR = (r: number) => Math.min(1.91, Math.max(0.8, r));
   const R = clampR(pics[0].w / pics[0].h);
-  const out: string[] = [];
+  const out: ({ image: string } | { video: string })[] = [];
+  if (pics.some((m) => m.video && !m.video.uploaded)) { await uploadPending(); for (const m of pics) if (m.video && m.art) { const a = await gallery.get(m.art); if (a) m.video.uploaded = a.file.uploaded; } }
   for (const m of pics) {
+    if (m.video) { if (!m.video.uploaded) throw new Error("The video is not in storage yet (it uploads from the device that made it when you Sync)."); out.push({ video: m.video.key }); continue; }
     const url = URL.createObjectURL(m.blob!); const im = new Image(); im.src = url; await im.decode(); URL.revokeObjectURL(url);
     const r = pics.length > 1 ? R : clampR(im.naturalWidth / im.naturalHeight);
     const W = r >= 1 ? 1440 : Math.round(1440 * r), H = r >= 1 ? Math.round(1440 / r) : 1440;
@@ -98,15 +105,15 @@ async function forInstagram(pics: Media[], fit: Post["fit"]): Promise<string[]> 
     x.fillStyle = "#FFFFFF"; x.fillRect(0, 0, W, H); x.imageSmoothingQuality = "high";
     const k = fit === "crop" ? Math.max(W / im.naturalWidth, H / im.naturalHeight) : Math.min(W / im.naturalWidth, H / im.naturalHeight);
     const w = im.naturalWidth * k, h = im.naturalHeight * k; x.drawImage(im, (W - w) / 2, (H - h) / 2, w, h);
-    out.push(await b64(await new Promise<Blob>((res) => cv.toBlob((b) => res(b!), "image/jpeg", 0.9))));
+    out.push({ image: await b64(await new Promise<Blob>((res) => cv.toBlob((b) => res(b!), "image/jpeg", 0.9))) });
   }
   return out;
 }
 async function toInstagram(p: Post, pics: Media[], account: { id: string; username: string }, log: (m: string) => void): Promise<string> {
   log(`@${account.username}: preparing…`);
-  const images = await forInstagram(pics.slice(0, 10), p.fit);
-  const prep = await worker<{ container: string; keys: string[] }>("ig/prepare", { method: "POST", body: { account: account.id, caption: p.caption, images } });
-  for (let i = 0; i < 40; i++) {
+  const items = await forInstagram(pics.slice(0, 10), p.fit);
+  const prep = await worker<{ container: string; keys: string[] }>("ig/prepare", { method: "POST", body: { account: account.id, caption: p.caption, items, kind: p.kind === "reel" && pics.length === 1 && pics[0].video ? "reel" : "feed" } });
+  for (let i = 0; i < 100; i++) {
     const st = await worker<{ status: string; detail: string }>(`ig/status?account=${encodeURIComponent(account.id)}&container=${encodeURIComponent(prep.container)}`);
     if (st.status === "FINISHED") break;
     if (st.status === "ERROR" || st.status === "EXPIRED") throw new Error(`Instagram could not take the pictures (${st.detail || st.status}).`);
@@ -120,14 +127,23 @@ async function toInstagram(p: Post, pics: Media[], account: { id: string; userna
 export function mountPublish(host: HTMLElement, ctx: ModCtx) {
   let list: Post[] = [], pics: Media[] = [], open: string | null = sessionStorage.getItem("studio.pub.open");
   let series: Series[] | null = null, accounts: { id: string; username: string; expires: number }[] | null = null, accErr = "", siteErr = "";
-  let picker: "" | "inbox" | "sketches" | "editions" = "", pickItems: { id: string; label: string; src: string; get: () => Promise<Blob> }[] = [];
+  let picker: "" | "gallery" = "", pickItems: { id: string; label: string; src: string; get: () => Promise<Blob> }[] = [];
   let busy = "", working = false;
   const save = saver<Post>((r) => posts.save(r), ctx.changed);
   const cur = () => list.find((p) => p.id === open);
   async function load() {
     list = (await posts.list()).sort((a, b) => b.updated - a.updated);
     if (open && !cur()) open = null;
-    const p = cur(); pics = p ? (await media.list()).filter((m) => m.post === p.id).sort((a, b) => p.media.indexOf(a.id) - p.media.indexOf(b.id)) : [];
+    const p = cur(); pics = [];
+    if (p) {
+      const own = new Map((await media.list()).filter((m) => m.post === p.id).map((m) => [m.id, m]));
+      for (const id of p.media) {
+        if (!id.startsWith("a:")) { const m = own.get(id); if (m) pics.push(m); continue; }
+        const a = await gallery.get(id.slice(2)); if (!a) continue;
+        const isV = a.kind === "video", blob = isV ? a.blob : (await fullFile(a)) || a.blob;
+        pics.push({ id, created: a.created, updated: a.updated, post: p.id, name: a.file.name, w: a.file.w || a.w || 1, h: a.file.h || a.h || 1, blob, art: a.id, ...(isV ? { video: { key: a.file.key, uploaded: a.file.uploaded, size: a.file.size } } : {}) });
+      }
+    }
     draw();
   }
   async function loadTargets() {
@@ -166,9 +182,9 @@ export function mountPublish(host: HTMLElement, ctx: ModCtx) {
     host.innerHTML = `<section class="pn work span12"><div class="head"><span class="c">P.02</span><span class="t">${esc(p.title || "New post")}</span><span class="r m">${p.history.some((h) => h.ok) ? "Published" : "Draft"}</span></div>
       <div class="body"><div class="row"><button class="btn" data-x="back">← All posts</button><button class="btn danger" data-x="del">Delete post</button></div>
       <div class="m muted">Pictures (up to 10; Instagram shows them in this order)</div>
-      <div class="pub-pics">${pics.map((m, i) => `<div class="pub-pic"><img src="${blobUrl(m.blob)}" alt=""><div class="row"><button class="btn small" data-x="left" data-i="${i}" aria-label="Move left" ${i ? "" : "disabled"}>←</button><button class="btn small" data-x="right" data-i="${i}" aria-label="Move right" ${i < pics.length - 1 ? "" : "disabled"}>→</button><button class="btn small" data-x="rm" data-i="${i}" aria-label="Remove">×</button></div><span class="m muted">${m.w}×${m.h}${(m.w / m.h < 0.8 || m.w / m.h > 1.91) ? " · outside Instagram's shape" : ""}</span></div>`).join("")}</div>
-      <div class="row"><button class="btn" data-x="add-files">Add files</button><button class="btn" data-x="pick" data-v="inbox">From Inbox</button><button class="btn" data-x="pick" data-v="sketches">From Sketchbook</button><button class="btn" data-x="pick" data-v="editions">From Editions</button></div>
-      ${picker ? `<div class="pub-picker"><div class="row"><span class="m">${picker === "inbox" ? "Inbox photos" : picker === "sketches" ? "Sketches" : "Edition pictures"}</span><button class="btn small" data-x="pick-close">Close</button></div><div class="pick-grid">${pickItems.length ? pickItems.map((it) => `<button data-x="pick-add" data-id="${esc(it.id)}">${it.src ? `<img src="${esc(it.src)}" alt="">` : ""}<span class="m">${esc(it.label)}</span></button>`).join("") : '<p class="empty">Nothing with a picture here.</p>'}</div></div>` : ""}
+      <div class="pub-pics">${pics.map((m, i) => `<div class="pub-pic"><img src="${blobUrl(m.blob)}" alt=""><div class="row"><button class="btn small" data-x="left" data-i="${i}" aria-label="Move left" ${i ? "" : "disabled"}>←</button><button class="btn small" data-x="right" data-i="${i}" aria-label="Move right" ${i < pics.length - 1 ? "" : "disabled"}>→</button><button class="btn small" data-x="rm" data-i="${i}" aria-label="Remove">×</button></div><span class="m muted">${m.w}×${m.h}${m.video ? " · video" : (m.w / m.h < 0.8 || m.w / m.h > 1.91) ? " · outside Instagram's shape" : ""}</span></div>`).join("")}</div>
+      <div class="row"><button class="btn" data-x="add-files">Add files</button><button class="btn" data-x="pick" data-v="gallery">From Gallery</button></div>
+      ${picker ? `<div class="pub-picker"><div class="row"><span class="m">Gallery</span><button class="btn small" data-x="pick-close">Close</button></div><div class="pick-grid">${pickItems.length ? pickItems.map((it) => `<button data-x="pick-add" data-id="${esc(it.id)}">${it.src ? `<img src="${esc(it.src)}" alt="">` : ""}<span class="m">${esc(it.label)}</span></button>`).join("") : '<p class="empty">Nothing with a picture here.</p>'}</div></div>` : ""}
       <div class="grid2">
         <div class="field wide"><label>Title (website caption and series name)</label><input data-f="title" value="${esc(p.title)}"></div>
         <div class="field wide"><label>Caption (Instagram; also the intro of a new website series)</label><textarea data-f="caption" rows="6">${esc(p.caption)}</textarea><span class="m muted" data-count>${caption(p)}</span></div>
@@ -177,7 +193,8 @@ export function mountPublish(host: HTMLElement, ctx: ModCtx) {
         <div class="pub-t"><label class="pl-pen"><input type="checkbox" data-t="web" ${p.web ? "checked" : ""} ${webCfg() ? "" : "disabled"}> Website</label>
           ${webCfg() ? `<select data-f="series" aria-label="Series">${(series || []).map((s) => `<option value="${esc(s.id)}" ${p.series === s.id ? "selected" : ""}>${esc(s.name)} (${s.works.length})</option>`).join("")}<option value="" ${!p.series || !(series || []).some((s) => s.id === p.series) ? "selected" : ""}>New series…</option></select>${!p.series || !(series || []).some((s) => s.id === p.series) ? `<input data-f="newSeries" value="${esc(p.newSeries)}" placeholder="New series name">` : ""}` : '<span class="m muted">Connect below</span>'}</div>
         <div class="pub-t"><span class="m">Instagram</span>${accounts?.length ? accounts.map((a) => `<label class="pl-pen"><input type="checkbox" data-ig="${esc(a.id)}" ${p.ig.includes(a.id) ? "checked" : ""}> @${esc(a.username)}</label>`).join("") : '<span class="m muted">No accounts connected</span>'}
-          <div class="sk-seg" role="group" aria-label="Fit"><button data-x="fit" data-v="pad" aria-pressed="${p.fit === "pad"}">Fit on white</button><button data-x="fit" data-v="crop" aria-pressed="${p.fit === "crop"}">Crop</button></div></div>
+          <div class="sk-seg" role="group" aria-label="Fit"><button data-x="fit" data-v="pad" aria-pressed="${p.fit === "pad"}">Fit on white</button><button data-x="fit" data-v="crop" aria-pressed="${p.fit === "crop"}">Crop</button></div>
+          ${pics.some((m) => m.video) ? `<span class="m muted">${pics.length === 1 ? "One video goes up as a Reel, also shown in your feed." : "Videos go into the carousel as they are; Instagram takes MP4 (H.264), 3 s to 15 min."}</span>` : ""}</div>
       </div>
       <div class="row"><button class="btn primary" data-x="go" ${working || !pics.length ? "disabled" : ""}>Publish to selected</button>${canShare ? `<button class="btn" data-x="share" ${pics.length ? "" : "disabled"}>Share…</button>` : ""}<span class="m" data-busy>${esc(busy)}</span></div>
       ${p.history.length ? `<div class="pub-hist">${p.history.slice().reverse().map((h) => `<div class="row"><span class="m muted">${esc(new Date(h.at).toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" }))}</span><span>${esc(h.target)}</span><span class="m ${h.ok ? "" : "warn"}">${h.ok ? "Published" : "Failed"}</span>${h.url ? `<a href="${esc(h.url)}" target="_blank" rel="noopener">Open ↗</a>` : ""}${h.note ? `<span class="m muted">${esc(h.note)}</span>` : ""}</div>`).join("")}</div>` : ""}
@@ -198,26 +215,25 @@ export function mountPublish(host: HTMLElement, ctx: ModCtx) {
     if (x === "new") { const t = Date.now(); const n: Post = { id: newId(), created: t, updated: t, title: "", caption: "", media: [], fit: "pad", web: !!webCfg(), series: "", newSeries: "", ig: [], history: [] }; await posts.save(n); open = n.id; sessionStorage.setItem("studio.pub.open", n.id); await load(); ctx.changed(); }
     else if (x === "open") { open = b.dataset.id!; sessionStorage.setItem("studio.pub.open", open); picker = ""; await load(); }
     else if (x === "back") { open = null; sessionStorage.removeItem("studio.pub.open"); picker = ""; await load(); }
-    else if (x === "del" && p) { if (!confirm("Delete this post from Studio on all devices? Anything already published stays online.")) return; for (const m of pics) await media.remove(m.id); await posts.remove(p.id); open = null; await load(); ctx.changed(); }
+    else if (x === "del" && p) { if (!confirm("Delete this post from Studio on all devices? Anything already published stays online.")) return; for (const m of pics) if (!m.art) await media.remove(m.id); await posts.remove(p.id); open = null; await load(); ctx.changed(); }
     else if (x === "add-files") { for (const f of await pickFile("image/*", true)) await addBlob(f, f.name); }
     else if (x === "pick") {
       picker = b.dataset.v as typeof picker;
-      if (picker === "inbox") pickItems = (await inbox.list()).filter((i: InboxItem) => i.kind === "photo" && i.blob).map((i) => ({ id: i.id, label: i.text || "Photo", src: blobUrl(i.blob), get: async () => i.blob! }));
-      else if (picker === "sketches") pickItems = (await sketches.list()).filter((k: Sketch) => k.strokes.length).map((k) => ({ id: k.id, label: k.name, src: k.thumb || "", get: () => toPng(k) }));
-      else pickItems = (await eds.list()).filter((e) => e.blob).map((e) => ({ id: e.id, label: e.title || "Edition", src: blobUrl(e.blob), get: async () => e.blob! }));
+      pickItems = (await gallery.list()).sort((a, b) => b.created - a.created).filter((a) => a.kind !== "sound" && a.kind !== "other").map((a) => ({ id: a.id, label: `${a.title}${a.kind === "video" ? " ▶" : ""} · ${a.project}`, src: blobUrl(a.blob), get: async () => a.blob! }));
       draw();
     }
     else if (x === "pick-close") { picker = ""; draw(); }
-    else if (x === "pick-add") { const it = pickItems.find((i) => i.id === b.dataset.id); if (it) { setBusy("Adding…"); await addBlob(await it.get(), it.label); setBusy(""); } }
+    else if (x === "pick-add" && p) { if (p.media.length >= 10) { ctx.toast("Ten at most."); return; } if (!p.media.includes("a:" + b.dataset.id)) { p.media.push("a:" + b.dataset.id); await posts.save(p); ctx.changed(); await load(); } }
     else if ((x === "left" || x === "right" || x === "rm") && p) {
       const i = +b.dataset.i!;
-      if (x === "rm") { await media.remove(pics[i].id); p.media = p.media.filter((id) => id !== pics[i].id); }
+      if (x === "rm") { if (!pics[i].art) await media.remove(pics[i].id); p.media = p.media.filter((id) => id !== pics[i].id); }
       else { const j = x === "left" ? i - 1 : i + 1; [p.media[i], p.media[j]] = [p.media[j], p.media[i]]; }
       await posts.save(p); ctx.changed(); await load();
     }
     else if (x === "fit" && p) { p.fit = b.dataset.v as Post["fit"]; save(p.id, cur); draw(); }
     else if (x === "share" && p) {
-      const files = pics.map((m, i) => new File([m.blob!], `${(p.title || "studio").replace(/[^\w -]+/g, "") || "studio"} ${i + 1}.jpg`, { type: "image/jpeg" }));
+      const files: File[] = [];
+      for (const [i, m] of pics.entries()) { const a = m.art ? await gallery.get(m.art) : undefined; const f = a ? (await fullFile(a)) || m.blob! : m.blob!; files.push(new File([f], a ? a.file.name : `${(p.title || "studio").replace(/[^\w -]+/g, "") || "studio"} ${i + 1}.jpg`, { type: a ? a.file.type : "image/jpeg" })); }
       try { await navigator.share({ files, text: p.caption, title: p.title }); } catch (e) { if ((e as Error).name !== "AbortError") ctx.toast("This device cannot share these files."); }
     }
     else if (x === "go" && p) {
@@ -227,7 +243,11 @@ export function mountPublish(host: HTMLElement, ctx: ModCtx) {
       working = true; draw();
       for (const t of targets) {
         const name = t === "web" ? "Website" : `Instagram @${accounts!.find((a) => a.id === t)!.username}`;
-        try { const url = t === "web" ? await toWebsite(p, pics, setBusy) : await toInstagram(p, pics, accounts!.find((a) => a.id === t)!, setBusy); p.history.push({ at: Date.now(), target: name, ok: true, url, note: t === "web" ? "Live in about a minute" : "" }); }
+        try {
+          const url = t === "web" ? await toWebsite(p, pics, setBusy) : await toInstagram(p, pics, accounts!.find((a) => a.id === t)!, setBusy);
+          p.history.push({ at: Date.now(), target: name, ok: true, url, note: t === "web" ? "Live in about a minute" : "" });
+          for (const m of pics) if (m.art) { const a = await gallery.get(m.art); if (a) { a.history.push({ at: Date.now(), target: name, ok: true, url }); await gallery.save(a); } }
+        }
         catch (e) { p.history.push({ at: Date.now(), target: name, ok: false, note: (e as Error).message }); }
         await posts.save(p); ctx.changed();
       }

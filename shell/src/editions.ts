@@ -18,12 +18,29 @@ const MEDIA = ["Pen plot", "Giclée print", "Photograph", "Mixed"];
 const SIZES = ["A0", "A1", "A2", "A3", "A4", "50 × 70 cm", "70 × 100 cm"];
 
 /** Print list for the edition size and proofs, keeping what is already recorded. */
-function fitPrints(e: Edition) {
+export function fitPrints(e: { editionSize: number; ap: number; prints: Print[] }) {
   const want = [...Array.from({ length: Math.max(0, e.editionSize) }, (_, i) => `${i + 1}/${e.editionSize}`), ...Array.from({ length: Math.max(0, e.ap) }, (_, i) => `AP ${i + 1}/${e.ap}`)];
   const old = new Map(e.prints.map((p) => [p.n.startsWith("AP") ? "AP" + p.n.split(" ")[1].split("/")[0] : "N" + p.n.split("/")[0], p] as const));
   e.prints = want.map((n) => { const k = n.startsWith("AP") ? "AP" + n.split(" ")[1].split("/")[0] : "N" + n.split("/")[0]; const o = old.get(k); return o ? { ...o, n } : { n, status: "available" }; });
 }
 const counts = (e: Edition) => { const c: Record<string, number> = {}; for (const p of e.prints) c[p.status] = (c[p.status] || 0) + 1; return c; };
+
+export function certificate(e: { title: string; medium: string; size: string; paper: string; year: string; editionSize: number; ap: number; blob?: Blob }, p: Print, toast: (m: string) => void) {
+  const w = window.open("", "_blank"); if (!w) { toast("Allow pop-ups to print the certificate."); return; }
+  const img = e.blob ? blobUrl(e.blob) : "";
+  w.document.write(`<!doctype html><html lang="en-GB"><head><meta charset="utf-8"><title>Certificate · ${esc(e.title)} ${esc(p.n)}</title>
+    <link rel="stylesheet" href="${location.origin + location.pathname.replace(/[^/]*$/, "")}fonts/fonts.css">
+    <style>@page{size:A5 portrait;margin:14mm}body{font-family:'Inter Tight',system-ui,sans-serif;color:#1C1C1B;margin:0}
+    .c{display:flex;flex-direction:column;gap:6mm;min-height:180mm}.k{font:500 8pt 'IBM Plex Mono',monospace;letter-spacing:.1em;text-transform:uppercase;color:#66635C}
+    h1{font-size:20pt;margin:0;font-weight:600;letter-spacing:-.01em}img{max-width:100%;max-height:70mm;object-fit:contain;align-self:flex-start;border:.2mm solid #B9B6AF}
+    dl{display:grid;grid-template-columns:32mm 1fr;gap:2mm 4mm;margin:0;font-size:10pt}dt{font:500 8pt 'IBM Plex Mono',monospace;letter-spacing:.06em;text-transform:uppercase;color:#66635C;padding-top:1mm}dd{margin:0}
+    .sig{margin-top:auto;display:grid;grid-template-columns:1fr 1fr;gap:10mm;font-size:9pt}.sig div{border-top:.2mm solid #1C1C1B;padding-top:2mm}</style></head>
+    <body><div class="c"><div class="k">Certificate of authenticity</div><h1>${esc(e.title)}</h1>${img ? `<img src="${img}" alt="">` : ""}
+    <dl><dt>Print</dt><dd>${esc(p.n)}</dd><dt>Medium</dt><dd>${esc(e.medium)}</dd><dt>Size</dt><dd>${esc(e.size)}</dd>${e.paper ? `<dt>Paper</dt><dd>${esc(e.paper)}</dd>` : ""}<dt>Year</dt><dd>${esc(e.year)}</dd>${p.buyer ? `<dt>Collector</dt><dd>${esc(p.buyer)}</dd>` : ""}${p.date ? `<dt>Date</dt><dd>${esc(fmtDate(p.date))}</dd>` : ""}</dl>
+    <p style="font-size:9pt;color:#66635C;margin:0">This print is one of an edition of ${e.editionSize}${e.ap ? `, with ${e.ap} artist's proof${e.ap > 1 ? "s" : ""}` : ""}. No further prints of this edition will be made at this size.</p>
+    <div class="sig"><div>Michal Wojtkiewicz</div><div>Date</div></div></div><script>setTimeout(()=>print(),400)<\/script></body></html>`);
+  w.document.close();
+}
 
 export async function countEditions() { return (await editions.list()).length; }
 
@@ -78,22 +95,6 @@ export function mountEditions(host: HTMLElement, ctx: ModCtx) {
       </div></div></section>`;
   }
 
-  function certificate(e: Edition, p: Print) {
-    const w = window.open("", "_blank"); if (!w) { ctx.toast("Allow pop-ups to print the certificate."); return; }
-    const img = e.blob ? blobUrl(e.blob) : "";
-    w.document.write(`<!doctype html><html lang="en-GB"><head><meta charset="utf-8"><title>Certificate · ${esc(e.title)} ${esc(p.n)}</title>
-      <link rel="stylesheet" href="${location.origin + location.pathname.replace(/[^/]*$/, "")}fonts/fonts.css">
-      <style>@page{size:A5 portrait;margin:14mm}body{font-family:'Inter Tight',system-ui,sans-serif;color:#1C1C1B;margin:0}
-      .c{display:flex;flex-direction:column;gap:6mm;min-height:180mm}.k{font:500 8pt 'IBM Plex Mono',monospace;letter-spacing:.1em;text-transform:uppercase;color:#66635C}
-      h1{font-size:20pt;margin:0;font-weight:600;letter-spacing:-.01em}img{max-width:100%;max-height:70mm;object-fit:contain;align-self:flex-start;border:.2mm solid #B9B6AF}
-      dl{display:grid;grid-template-columns:32mm 1fr;gap:2mm 4mm;margin:0;font-size:10pt}dt{font:500 8pt 'IBM Plex Mono',monospace;letter-spacing:.06em;text-transform:uppercase;color:#66635C;padding-top:1mm}dd{margin:0}
-      .sig{margin-top:auto;display:grid;grid-template-columns:1fr 1fr;gap:10mm;font-size:9pt}.sig div{border-top:.2mm solid #1C1C1B;padding-top:2mm}</style></head>
-      <body><div class="c"><div class="k">Certificate of authenticity</div><h1>${esc(e.title)}</h1>${img ? `<img src="${img}" alt="">` : ""}
-      <dl><dt>Print</dt><dd>${esc(p.n)}</dd><dt>Medium</dt><dd>${esc(e.medium)}</dd><dt>Size</dt><dd>${esc(e.size)}</dd>${e.paper ? `<dt>Paper</dt><dd>${esc(e.paper)}</dd>` : ""}<dt>Year</dt><dd>${esc(e.year)}</dd>${p.buyer ? `<dt>Collector</dt><dd>${esc(p.buyer)}</dd>` : ""}${p.date ? `<dt>Date</dt><dd>${esc(fmtDate(p.date))}</dd>` : ""}</dl>
-      <p style="font-size:9pt;color:#66635C;margin:0">This print is one of an edition of ${e.editionSize}${e.ap ? `, with ${e.ap} artist's proof${e.ap > 1 ? "s" : ""}` : ""}. No further prints of this edition will be made at this size.</p>
-      <div class="sig"><div>Michal Wojtkiewicz</div><div>Date</div></div></div><script>setTimeout(()=>print(),400)<\/script></body></html>`);
-    w.document.close();
-  }
   const printRows = (es: Edition[]) => csv([["Edition", "Print", "Status", "Buyer", "Date", "Price", "Medium", "Size", "Paper", "Year", "Notes"], ...es.flatMap((e) => e.prints.map((p) => [e.title, p.n, p.status, p.buyer || "", p.date || "", p.price || e.price || "", e.medium, e.size, e.paper, e.year, p.notes || ""]))]);
 
   host.onclick = async (ev) => {
@@ -104,7 +105,7 @@ export function mountEditions(host: HTMLElement, ctx: ModCtx) {
     else if (x === "back") { open = null; sessionStorage.removeItem("studio.ed.open"); await load(); }
     else if (x === "pic" && e) { const [f] = await pickFile(); if (!f) return; const p = await preparePhoto(f, 1600); e.blob = p.blob; e.w = p.w; e.h = p.h; await editions.save(e); ctx.changed(); draw(); }
     else if (x === "del" && e) { if (!confirm(`Delete “${e.title || "this edition"}” and its print records on all devices?`)) return; await editions.remove(e.id); open = null; sessionStorage.removeItem("studio.ed.open"); await load(); ctx.changed(); ctx.toast("Edition deleted."); }
-    else if (x === "cert" && e) certificate(e, e.prints[+b.dataset.i!]);
+    else if (x === "cert" && e) certificate(e, e.prints[+b.dataset.i!], ctx.toast);
     else if (x === "csv" && e) download(new Blob([printRows([e])], { type: "text/csv" }), `${(e.title || "edition").replace(/[^\w -]+/g, "")} prints.csv`);
     else if (x === "csv-all") download(new Blob([printRows(list)], { type: "text/csv" }), "Editions prints.csv");
   };

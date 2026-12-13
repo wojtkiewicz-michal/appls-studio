@@ -6,6 +6,7 @@
 // To update the board later: put the new page into apps/board/board.html and rebuild.
 import { readFileSync, writeFileSync, mkdirSync, copyFileSync, existsSync } from "node:fs";
 import { join, dirname } from "node:path";
+import { execSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 let s = readFileSync(join(root, "apps/board/board.html"), "utf8");
@@ -101,6 +102,115 @@ async function boot() {`, "connect screen");
 
 // 7. offline worker in this folder
 patch("navigator.serviceWorker.register('/sw.js')", "navigator.serviceWorker.register('./sw.js')", "service worker");
+
+
+// 8. Sketchbook tools on the board (13 Dec 2026): pressure pen, pencil and marker drawn with perfect-freehand
+//    (pressure kept per point), Studio Library palettes, SVG export of a canvas for the plotter, and "To Generative".
+const pf = execSync(`"${join(root, "node_modules/.bin/esbuild")}" "${join(root, "node_modules/perfect-freehand/dist/cjs/index.js")}" --bundle --minify --format=iife --global-name=PF`, { encoding: "utf8" });
+patch("// ==== 01-util.js ====", `// perfect-freehand 1.2 (MIT, Steve Ruiz): pressure-sensitive stroke outlines\n${pf}\n// ==== 01-util.js ====`, "freehand lib");
+patch("toolOpts: { shape: 'rect', penColor: 'ink', penWidth: 3, noteColor: 'yellow' },", "toolOpts: { shape: 'rect', penColor: 'ink', penWidth: 3, noteColor: 'yellow', penTool: localStorage.getItem('studio.board.tool') || 'pen' },", "tool opts");
+patch(`      Draft.stroke = { id: uid(), type: 'stroke', x: p.x, y: p.y, w: 1, h: 1, z: 0, props: { pts: [p.x, p.y], color: S.toolOpts.penColor, sw: S.toolOpts.penWidth, bw: 1, bh: 1, abs: true } };
+      g = { kind: 'draw', pts: [p.x, p.y], last: p };`, `      const sim = e.pointerType !== 'pen';
+      const pr0 = sim ? 0.5 : (e.pressure || 0.5);
+      Draft.stroke = { id: uid(), type: 'stroke', x: p.x, y: p.y, w: 1, h: 1, z: 0, props: { pts: [p.x, p.y], pr: [pr0], tool: S.toolOpts.penTool, sim, color: S.toolOpts.penColor, sw: S.toolOpts.penWidth, bw: 1, bh: 1, abs: true } };
+      g = { kind: 'draw', pts: [p.x, p.y], pr: [pr0], sim, last: p };`, "pen down");
+patch(`        g.pts.push(wp.x, wp.y); g.last = wp;
+      }
+      Draft.stroke.props.pts = g.pts; Draft.stroke.props.v = g.pts.length;`, `        g.pts.push(wp.x, wp.y); g.pr.push(g.sim ? 0.5 : (ev.pressure || 0.5)); g.last = wp;
+      }
+      Draft.stroke.props.pts = g.pts; Draft.stroke.props.pr = g.pr; Draft.stroke.props.v = g.pts.length;`, "pen move");
+patch(`      const el = newEl('stroke', x1, y1, w, h, { pts: rel, color: S.toolOpts.penColor, sw, bw: w, bh: h });`, `      const fx = S.toolOpts.penTool === 'marker' ? 3 : 1; x1 -= sw * fx; y1 -= sw * fx; x2 += sw * fx; y2 += sw * fx;
+      const w2 = Math.max(1, x2 - x1), h2 = Math.max(1, y2 - y1);
+      const rel2 = pts.map((v, i) => Math.round((i % 2 ? v - y1 : v - x1) * 10) / 10);
+      const el = newEl('stroke', x1, y1, w2, h2, { pts: rel2, pr: g.pr.map((v) => Math.round(v * 100) / 100), tool: S.toolOpts.penTool, sim: g.sim, color: S.toolOpts.penColor, sw, bw: w2, bh: h2 });`, "pen up");
+patch(`function strokePath(e) {`, `const FH = { pen: { k: 1.6, thinning: 0.62, a: 1 }, pencil: { k: 0.9, thinning: 0.78, a: 0.82 }, marker: { k: 4.2, thinning: 0, a: 0.5 } };
+function fhPath(e) {
+  const key = 'f' + e.id + ':' + e.props.pts.length + ':' + (e.props.v || 0);
+  let p = pathCache.get(key); if (p) return p;
+  const t = FH[e.props.tool] || FH.pen, pts = e.props.pts, pr = e.props.pr || [], arr = [];
+  for (let i = 0; i < pts.length; i += 2) arr.push([pts[i], pts[i + 1], pr[i / 2] ?? 0.5]);
+  const o = PF.getStroke(arr, { size: (e.props.sw || 3) * t.k, thinning: t.thinning, smoothing: 0.5, streamline: 0.45, simulatePressure: !!e.props.sim && e.props.tool !== 'marker', last: true });
+  p = new Path2D();
+  if (o.length) { p.moveTo(o[0][0], o[0][1]); for (let i = 1; i < o.length; i++) { const a = o[i], b = o[(i + 1) % o.length]; p.quadraticCurveTo(a[0], a[1], (a[0] + b[0]) / 2, (a[1] + b[1]) / 2); } p.closePath(); }
+  if (pathCache.size > 3000) pathCache.clear();
+  pathCache.set(key, p); return p;
+}
+function strokePath(e) {`, "freehand path");
+patch(`      c.strokeStyle = col(p.color); c.lineWidth = (p.sw || 3) / Math.sqrt(Math.abs(sx * sy) || 1);
+      c.lineCap = 'round'; c.lineJoin = 'round';
+      c.stroke(strokePath(e));
+      c.restore();`, `      if (p.pr) { c.fillStyle = col(p.color); c.globalAlpha = (FH[p.tool] || FH.pen).a; c.fill(fhPath(e)); c.globalAlpha = 1; c.restore(); break; }
+      c.strokeStyle = col(p.color); c.lineWidth = (p.sw || 3) / Math.sqrt(Math.abs(sx * sy) || 1);
+      c.lineCap = 'round'; c.lineJoin = 'round';
+      c.stroke(strokePath(e));
+      c.restore();`, "freehand draw");
+patch(`    else if (t === 'pen') html = INK_COLORS.map((c) => \`<button class="sw \${S.toolOpts.penColor === c ? 'on' : ''}" data-pc="\${c}" style="background:\${swatchCss(c)}" aria-label="Colour"></button>\`).join('') + '<div class="vsep"></div>' +
+      [2, 4, 8].map((w) => \`<button class="tb \${S.toolOpts.penWidth === w ? 'on' : ''}" data-pw="\${w}">\${w === 2 ? 'Fine' : w === 4 ? 'Medium' : 'Bold'}</button>\`).join('');`, `    else if (t === 'pen') {
+      const pals = studioPalettes(), cur = localStorage.getItem('studio.board.palette') || '', pal = pals.find((x) => x.name === cur);
+      const cols = pal ? pal.colors : INK_COLORS;
+      html = [['pen', 'Pen'], ['pencil', 'Pencil'], ['marker', 'Marker']].map(([k, l]) => \`<button class="tb \${S.toolOpts.penTool === k ? 'on' : ''}" data-pt="\${k}">\${l}</button>\`).join('') + '<div class="vsep"></div>' +
+        cols.map((c) => \`<button class="sw \${S.toolOpts.penColor === c ? 'on' : ''}" data-pc="\${c}" style="background:\${swatchCss(c)}" aria-label="Colour \${c}"></button>\`).join('') +
+        \`<select class="szin" data-palsel style="width:auto;max-width:150px" aria-label="Palette"><option value="">Board colours</option>\${pals.map((x) => \`<option \${x.name === cur ? 'selected' : ''}>\${x.name.replace(/[<&"]/g, '')}</option>\`).join('')}</select>\` + '<div class="vsep"></div>' +
+        [1, 2, 4, 8].map((w) => \`<button class="tb \${S.toolOpts.penWidth === w ? 'on' : ''}" data-pw="\${w}">\${w === 1 ? 'Hair' : w === 2 ? 'Fine' : w === 4 ? 'Medium' : 'Bold'}</button>\`).join('');
+    }`, "pen flyout");
+patch(`      if (b.dataset.nc) S.toolOpts.noteColor = b.dataset.nc;
+      renderFly();
+    };`, `      if (b.dataset.nc) S.toolOpts.noteColor = b.dataset.nc;
+      if (b.dataset.pt) { S.toolOpts.penTool = b.dataset.pt; localStorage.setItem('studio.board.tool', b.dataset.pt); }
+      renderFly();
+    };
+    const ps = fly.querySelector('[data-palsel]');
+    if (ps) ps.onchange = () => { localStorage.setItem('studio.board.palette', ps.value); const pal = studioPalettes().find((x) => x.name === ps.value); S.toolOpts.penColor = pal ? pal.colors[0] : 'ink'; renderFly(); };`, "flyout clicks");
+patch(`function closePopovers() {`, `function studioPalettes() { try { return JSON.parse(localStorage.getItem('studio.palettes') || '[]'); } catch { return []; } }
+  function closePopovers() {`, "palettes");
+patch(`h += tb('Rename', 'rename') + tb(P.fill === 'none' ? 'Transparent' : 'Paper', 'ffill') + vsep + tb('PNG', 'png') + tb('PDF', 'pdf') + vsep;`, `h += tb('Rename', 'rename') + tb(P.fill === 'none' ? 'Transparent' : 'Paper', 'ffill') + vsep + tb('PNG', 'png') + tb('PDF', 'pdf') + tb('SVG', 'svg') + tb('To Generative', 'togen') + vsep;`, "frame buttons");
+patch(`        case 'pdf': exportFrame(el, 'pdf'); return;`, `        case 'pdf': exportFrame(el, 'pdf'); return;
+        case 'svg': { const s = frameSvg(el); if (!s) return; saveBlob(new Blob([s.svg], { type: 'image/svg+xml' }), s.name + '.svg'); return; }
+        case 'togen': toGenerative(el); return;`, "frame actions");
+patch(`  async function exportFrame(f, kind) {`, `  // the drawing inside a canvas as an SVG for the plotter: centre lines in mm, one Inkscape layer per colour
+  function frameSvg(f) {
+    const inside = sortedEls().filter((e) => e.type === 'stroke' && rectsIntersect(f, elRect(e)));
+    if (!inside.length) { toast('There is no drawing in this canvas.'); return null; }
+    const MM = 25.4 / 96, n = (v) => Math.round(v * MM * 100) / 100, layers = new Map();
+    for (const e of inside) {
+      const p = e.props, sx = e.w / (p.bw || 1), sy = e.h / (p.bh || 1), c = col(p.color);
+      const pts = []; for (let i = 0; i < p.pts.length; i += 2) pts.push(n(e.x + p.pts[i] * sx - f.x) + ',' + n(e.y + p.pts[i + 1] * sy - f.y));
+      const w = n((p.sw || 3) * (FH[p.tool] || FH.pen).k * 0.6);
+      if (!layers.has(c)) layers.set(c, []);
+      layers.get(c).push(\`<path d="M\${pts.join(' L')}" fill="none" stroke="\${c}" stroke-width="\${w}" stroke-linecap="round" stroke-linejoin="round"/>\`);
+    }
+    const name = (f.props.name || 'canvas').replace(/[^\\w\\- ]+/g, '').trim() || 'canvas';
+    let i = 0;
+    const svg = \`<?xml version="1.0" encoding="UTF-8"?>\\n<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" width="\${n(f.w)}mm" height="\${n(f.h)}mm" viewBox="0 0 \${n(f.w)} \${n(f.h)}">\\n\` +
+      [...layers].map(([c, ps]) => \`<g inkscape:groupmode="layer" inkscape:label="\${++i} \${c}" id="pen\${i}">\\n\${ps.join('\\n')}\\n</g>\`).join('\\n') + '\\n</svg>\\n';
+    return { svg, name };
+  }
+  function toGenerative(f) {
+    const s = frameSvg(f); if (!s) return;
+    const r = indexedDB.open('appls');
+    r.onupgradeneeded = () => { r.transaction.abort(); };
+    r.onerror = () => toast('Open Generative once on this device first.');
+    r.onsuccess = () => {
+      const db = r.result;
+      if (!db.objectStoreNames.contains('projects') || !db.objectStoreNames.contains('assets')) { db.close(); toast('Open Generative once on this device first.'); return; }
+      const q = db.transaction('projects').objectStore('projects').getAll();
+      q.onsuccess = () => {
+        const ps = q.result.sort((a, b) => b.updated - a.updated);
+        if (!ps.length) { db.close(); toast('No Generative projects on this device yet.'); return; }
+        const yy = (t) => { const d = new Date(t); return String(d.getFullYear()).slice(2) + String(d.getMonth() + 1).padStart(2, '0') + String(d.getDate()).padStart(2, '0'); };
+        const label = (p) => (p.tag || yy(p.created)) + ' ' + p.name;
+        dialog(\`<h3>To Generative</h3><p>Add “\${s.name}” as an SVG asset to a project.</p><label>Project<select id="tgP" class="szin" style="width:100%;height:34px">\${ps.map((p, i) => \`<option value="\${i}">\${label(p).replace(/[<&"]/g, '')}</option>\`).join('')}</select></label><div class="row"><button class="btn" id="tgC">Cancel</button><button class="btn pri" id="tgO">Add</button></div>\`, (d, close) => {
+          d.querySelector('#tgC').onclick = () => { close(); db.close(); };
+          d.querySelector('#tgO').onclick = () => {
+            const p = ps[+d.querySelector('#tgP').value], name = s.name.toLowerCase().replace(/\\s+/g, '-') + '.svg', blob = new Blob([s.svg], { type: 'image/svg+xml' });
+            const t = db.transaction('assets', 'readwrite'); t.objectStore('assets').put({ key: p.id + '/' + name, projectId: p.id, name, mime: 'image/svg+xml', blob, size: blob.size, updated: Date.now() });
+            t.oncomplete = () => { db.close(); close(); toast(\`Added to \${label(p)} as \${name}. In the code: s.svg('\${name}')\`, 6000); };
+          };
+        });
+      };
+    };
+  }
+  async function exportFrame(f, kind) {`, "svg and generative");
 
 const out = join(root, "dist/board");
 mkdirSync(join(out, "fonts"), { recursive: true });

@@ -9,7 +9,8 @@ import { optimise } from "../plotopt";
 import { buildTimeline } from "../anim/timeline";
 import { renderScore } from "../audio/score";
 import { motionScore } from "../anim/motion";
-import { projectFolder } from "../project";
+import { projectFolder, fullName } from "../project";
+import { addToGallery, uploadPending } from "../../../../shell/src/gallery-store";
 import type { LayerData } from "../model";
 import { wavBytes } from "../export/wav";
 import { chips, clear, h, overlay } from "./dom";
@@ -109,7 +110,12 @@ export function openExport(o: { project: Project; result: SketchResult; variant?
       () => `${seconds} s · ${opts.videoSize === "2160 × 3840" ? "exhibition" : opts.videoSize === "1080 × 1350" ? "feed 4:5" : "social 9:16"}`),
     row("wav", "Soundtrack only", "WAV 48 kHz 24-bit, the same music as the video", () => [], () => `${seconds} s`),
   ];
-  body.append(dest, h("section", { style: "display:flex;flex-direction:column;gap:4px" }, [h("span", { class: "label", style: "margin-bottom:6px" }, "Files"), ...fileRows]));
+  // Studio Gallery: finished pictures, SVG plots and videos are also added there, filed under this project
+  const toGal = h("input", { type: "checkbox" }) as HTMLInputElement;
+  toGal.checked = localStorage.getItem("appls.toGallery") !== "0";
+  toGal.onchange = () => localStorage.setItem("appls.toGallery", toGal.checked ? "1" : "0");
+  const galRow = h("label", { style: "display:flex;gap:8px;align-items:center;font-size:13px" }, [toGal, h("span", {}, "Add to Studio Gallery"), h("span", { class: "muted", style: "font-size:12px" }, "pictures, SVG and video, filed under this project")]);
+  body.append(dest, h("section", { style: "display:flex;flex-direction:column;gap:4px" }, [h("span", { class: "label", style: "margin-bottom:6px" }, "Files"), ...fileRows]), galRow);
   const results = h("section", { style: "display:flex;flex-direction:column;gap:10px" });
   body.append(results);
 
@@ -226,6 +232,14 @@ export function openExport(o: { project: Project; result: SketchResult; variant?
         const saved: Saved = await out.finish();
         bar.style.width = "100%";
         status.textContent = `${fmtBytes(saved.bytes)} · ${((performance.now() - t0) / 1000).toFixed(1)} s${info ? " · " + info : ""}`;
+        if (toGal.checked && /^(image|video)\//.test(job.mime)) {
+          try {
+            const blob = saved.blob || (saved.read ? await saved.read() : null);
+            if (blob) { const what = job.kind === "plot" ? (/_pen\d+-/.test(job.name) ? "pen layer" : "plot") : job.kind === "video" ? "video" : /_preview_/.test(job.name) ? "preview" : "print";
+              const ver = (job.name.match(/_(v\d{3})\./) || [])[1] || "";
+              await addToGallery({ blob, name: job.name, type: job.mime, project: fullName(p), projectId: p.id, source: "generative", variation: o.variant || undefined, title: `${p.name}${o.variant ? " · " + o.variant : ""} · ${what}${ver ? " " + ver : ""}` }); actions.append(h("span", { class: "mono muted" }, "In Gallery")); uploadPending().catch(() => {}); }
+          } catch { actions.append(h("span", { class: "mono muted" }, "Not added to Gallery")); }
+        }
         if (saved.path) actions.append(h("span", { class: "mono muted" }, "Saved to folder"));
         else {
           const b = h("button", { class: "btn small primary" }, "Save");

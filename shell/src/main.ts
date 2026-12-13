@@ -9,7 +9,7 @@ import { store as imgStore } from "../../apps/image/src/store";
 import { tagOf as imgTag } from "../../apps/image/src/project";
 import { inbox, preparePhoto, device, newId, type InboxItem } from "./inbox";
 import { syncCollection, pending as pendingColl } from "./collections";
-import { STORES } from "./db";
+import { SYNCED as STORES } from "./db";
 import { sketches, newSketch, mountEditor, PAGES, pageLabel, sketchTitle, type Sketch } from "./sketch";
 import { library, viewLibrary, blank, type LibItem, type LibKind, type LibTab, type Builtins } from "./library";
 import { builtinPalettes, builtinPens, builtinTools } from "./builtins";
@@ -17,14 +17,17 @@ import { mountWheel, presetWheel } from "./wheel";
 import { mountEditions, editions } from "./editions";
 import { mountPlotLog, plots } from "./plotlog";
 import { mountPublish, posts } from "./publish";
+import { mountGallery } from "./gallery";
+import { gallery, uploadPending } from "./gallery-store";
+import { pendingMoves, sketchesToBoard, inboxToBoard, editionsToGallery } from "./migrate";
 
 declare const __BUILD__: string;
 const VERSION = "1.0 · " + __BUILD__;
 const app = document.getElementById("app")!;
 applyTheme();
 
-type View = "home" | "inbox" | "settings" | "sketchbook" | "library" | "editions" | "plotlog" | "publish";
-const VIEWS: View[] = ["home", "inbox", "settings", "sketchbook", "library", "editions", "plotlog", "publish"];
+type View = "home" | "inbox" | "settings" | "sketchbook" | "library" | "editions" | "plotlog" | "publish" | "gallery";
+const VIEWS: View[] = ["home", "inbox", "settings", "sketchbook", "library", "editions", "plotlog", "publish", "gallery"];
 interface Work { module: "generative" | "image" | "sketchbook"; id: string; name: string; updated: number; thumb?: string }
 const S = {
   view: (location.hash.replace("#", "") as View) || "home",
@@ -33,7 +36,7 @@ const S = {
   libTab: (localStorage.getItem("studio.libTab") as LibTab) || "palette",
   built: { palettes: builtinPalettes(), pens: [], tools: builtinTools() } as Builtins,
   editing: null as string | null, unmount: null as null | (() => void),
-  pending: null as number | null, boardCount: null as number | null, mods: { editions: 0, plots: 0, posts: 0 },
+  pending: null as number | null, boardCount: null as number | null, mods: { editions: 0, plots: 0, posts: 0, gallery: 0 }, moves: { sketches: 0, inbox: 0, editions: 0 }, latestArt: null as null | { title: string; project: string; created: number },
   syncing: false,
   storage: "" as string, persisted: false,
 };
@@ -68,8 +71,8 @@ function openImage(id?: string) {
   else localStorage.setItem("applsimg.mode", "gallery");
   location.href = "./image/";
 }
-async function countMods() { const [e, p, q] = await Promise.all([editions.list(), plots.list(), posts.list()]); return { editions: e.length, plots: p.length, posts: q.length }; }
-function updateModCounts(m: { editions: number; plots: number; posts: number }) { S.mods = m; for (const [k, v] of Object.entries(m)) { const el = document.querySelector(`[data-mc="${k}"]`); if (el) el.textContent = String(v); } }
+async function countMods() { const [e, p, q, g] = await Promise.all([editions.list(), plots.list(), posts.list(), gallery.list()]); const l = g.sort((a, b) => b.created - a.created)[0]; S.latestArt = l ? { title: l.title, project: l.project, created: l.created } : null; return { editions: e.length, plots: p.length, posts: q.length, gallery: g.length }; }
+function updateModCounts(m: { editions: number; plots: number; posts: number; gallery: number }) { S.mods = m; for (const [k, v] of Object.entries(m)) { const el = document.querySelector(`[data-mc="${k}"]`); if (el) el.textContent = String(v); } }
 function openContactSheet() { location.href = "./contact-sheet/"; }
 function openBoard() { location.href = "./board/"; }
 /** Board connection on this device: the Worker's address and the Cloudflare Access service token. */
@@ -124,12 +127,13 @@ function openSketch(id: string) { location.hash = "#sketch/" + id; }
 // ---------------------------------------------------------------- data
 async function loadData() {
   const [gen, img, items, sks, lib] = await Promise.all([genStore.list().catch(() => []), imgStore.list().catch(() => []), inbox.list().catch(() => []), sketches.list().catch(() => []), library.list().catch(() => [])]);
-  S.genCount = gen.length; S.imgCount = img.length; S.items = items; S.sketches = sks; S.lib = lib; S.csCount = await contactSheetCount(); S.boardCount = await boardCount(); S.mods = await countMods();
+  S.genCount = gen.length; S.imgCount = img.length; S.items = items; S.sketches = sks; S.lib = lib; S.csCount = await contactSheetCount(); S.boardCount = await boardCount(); S.mods = await countMods(); S.moves = await pendingMoves().catch(() => S.moves);
+  try { localStorage.setItem("studio.palettes", JSON.stringify(allPalettes())); } catch { /* full */ }
   S.built.pens = await builtinPens().catch(() => []);
   S.works = [
     ...gen.map((p) => ({ module: "generative" as const, id: p.id, name: genName(p), updated: p.updated, thumb: p.thumb })),
     ...img.map((p) => ({ module: "image" as const, id: p.id, name: `${imgTag(p)} ${p.name}`, updated: p.updated, thumb: p.thumb })),
-    ...sks.map((k) => ({ module: "sketchbook" as const, id: k.id, name: sketchTitle(k), updated: k.updated, thumb: k.thumb })),
+    ...(localStorage.getItem("studio.migrated.sketches") === "1" ? [] : sks).map((k) => ({ module: "sketchbook" as const, id: k.id, name: sketchTitle(k), updated: k.updated, thumb: k.thumb })),
   ].sort((a, b) => b.updated - a.updated);
   try {
     const e = await navigator.storage?.estimate?.(); if (e?.usage !== undefined) S.storage = (e.usage / 1048576).toFixed(e.usage > 1048576 * 100 ? 0 : 1) + " MB";
@@ -142,14 +146,13 @@ async function loadPending() {
 }
 
 // ---------------------------------------------------------------- render
-const viewName: Record<View, string> = { home: "Home", inbox: "Inbox", settings: "Settings", sketchbook: "Sketchbook", library: "Library", editions: "Editions", plotlog: "Plot log", publish: "Publish" };
+const viewName: Record<View, string> = { home: "Home", inbox: "Inbox", settings: "Settings", sketchbook: "Sketchbook", library: "Library", editions: "Editions", plotlog: "Plot log", publish: "Publish", gallery: "Gallery" };
 function render(): void {
   if (S.editing) return renderEditor();
   if (S.unmount) { S.unmount(); S.unmount = null; }
   app.innerHTML = `<div class="sheet"><div class="layout">
     <header class="top">
       <button class="search" data-act="palette" aria-label="Search or run a command">${icon.search}<span>Search everything or type a command</span><span class="m" style="margin-left:auto">⌘K</span></button>
-      <button class="btn" data-act="go" data-v="inbox">Capture</button>
       <button class="btn" data-act="theme" aria-label="Switch theme">${icon.theme}<span>${getTheme() === "dark" ? "Light" : "Dark"}</span></button>
       <button class="btn primary" data-act="sync" data-sync>Sync</button>
     </header>
@@ -159,13 +162,10 @@ function render(): void {
         <button class="item" data-act="open-gen"><span class="n">01</span><span>Generative</span><span class="x">${S.genCount}</span></button>
         <button class="item" data-act="open-img"><span class="n">02</span><span>Image</span><span class="x">${S.imgCount}</span></button>
         <button class="item" data-act="open-cs"><span class="n">03</span><span>Contact Sheet</span><span class="x">${S.csCount ?? "PC"}</span></button>
-        <button class="item" data-act="go" data-v="inbox" ${S.view === "inbox" ? 'aria-current="page"' : ""}><span class="n">04</span><span>Inbox</span><span class="x" data-inbox-count>${S.items.length}</span></button>
-        <button class="item" data-act="go" data-v="sketchbook" ${S.view === "sketchbook" ? 'aria-current="page"' : ""}><span class="n">05</span><span>Sketchbook</span><span class="x">${S.sketches.length}</span></button>
+        <button class="item" data-act="open-board"><span class="n">04</span><span>Board</span><span class="x">${S.boardCount ?? (boardConn() ? "–" : "Set up")}</span></button>
+        <button class="item" data-act="go" data-v="gallery" ${S.view === "gallery" ? 'aria-current="page"' : ""}><span class="n">05</span><span>Gallery</span><span class="x" data-mc="gallery">${S.mods.gallery}</span></button>
         <button class="item" data-act="go" data-v="library" ${S.view === "library" ? 'aria-current="page"' : ""}><span class="n">06</span><span>Library</span><span class="x">${S.lib.length}</span></button>
-        <button class="item" data-act="open-board"><span class="n">07</span><span>Board</span><span class="x">${S.boardCount ?? (boardConn() ? "–" : "Set up")}</span></button>
-        <button class="item" data-act="go" data-v="editions" ${S.view === "editions" ? 'aria-current="page"' : ""}><span class="n">08</span><span>Editions</span><span class="x" data-mc="editions">${S.mods.editions}</span></button>
-        <button class="item" data-act="go" data-v="plotlog" ${S.view === "plotlog" ? 'aria-current="page"' : ""}><span class="n">09</span><span>Plot log</span><span class="x" data-mc="plots">${S.mods.plots}</span></button>
-        <button class="item" data-act="go" data-v="publish" ${S.view === "publish" ? 'aria-current="page"' : ""}><span class="n">10</span><span>Publish</span><span class="x" data-mc="posts">${S.mods.posts}</span></button>
+        <button class="item" data-act="go" data-v="plotlog" ${S.view === "plotlog" ? 'aria-current="page"' : ""}><span class="n">07</span><span>Plot log</span><span class="x" data-mc="plots">${S.mods.plots}</span></button>
         <button class="item" data-act="go" data-v="settings" ${S.view === "settings" ? 'aria-current="page"' : ""}><span class="n">99</span><span>Settings</span><span class="x"></span></button>
       </nav>
       <div class="tblock"><div class="cells">
@@ -175,11 +175,11 @@ function render(): void {
         <div class="cell"><div class="m">Last</div><div>${clock(lastSync())}</div></div>
       </div></div>
     </aside>
-    <main class="main" id="main" aria-label="${viewName[S.view]}">${S.view === "inbox" ? viewInbox() : S.view === "settings" ? viewSettings() : S.view === "sketchbook" ? viewSketchbook() : S.view === "library" ? viewLibrary(S.lib, S.libTab, S.built) : S.view === "editions" || S.view === "plotlog" || S.view === "publish" ? '<div class="mod-host"></div>' : viewHome()}</main>
+    <main class="main" id="main" aria-label="${viewName[S.view]}">${S.view === "inbox" ? viewInbox() : S.view === "settings" ? viewSettings() : S.view === "sketchbook" ? viewSketchbook() : S.view === "library" ? viewLibrary(S.lib, S.libTab, S.built) : S.view === "editions" || S.view === "plotlog" || S.view === "publish" || S.view === "gallery" ? '<div class="mod-host"></div>' : viewHome()}</main>
   </div></div>`;
   updateCounters();
   const mh = app.querySelector<HTMLElement>(".mod-host");
-  if (mh) { const mc = { toast, changed: () => { loadPending(); countMods().then(updateModCounts); } }; (S.view === "editions" ? mountEditions : S.view === "plotlog" ? mountPlotLog : mountPublish)(mh, mc); }
+  if (mh) { const mc = { toast, changed: () => { loadPending(); countMods().then(updateModCounts); } }; (S.view === "editions" ? mountEditions : S.view === "plotlog" ? mountPlotLog : S.view === "gallery" ? mountGallery : mountPublish)(mh, mc); }
   const wh = app.querySelector<HTMLElement>(".wheel-host");
   if (wh) mountWheel(wh, { palettes: allPalettes(), toast, save: async (name, colors, rule) => { const t = Date.now(); await library.save({ id: newId(), created: t, updated: t, kind: "palette", name, colors, rule }); S.lib = await library.list(); loadPending(); } });
 }
@@ -196,15 +196,13 @@ function viewHome() {
   const cards = works.map((w, i) => `<button class="card" data-act="open-work" data-i="${i}" aria-label="Open ${esc(w.name)}">
       <div class="img">${w.thumb ? `<img src="${esc(w.thumb)}" alt="">` : ""}</div>
       <div class="cap"><span class="no">${pad(i + 1)}</span><div class="tx"><div>${esc(w.name)}</div><div class="m muted" style="font-size:11px;margin-top:2px">${moduleName[w.module]} · ${ago(w.updated)}</div></div></div></button>`).join("");
-  const latest = S.items[0];
-  const latestTxt = latest ? (latest.kind === "photo" ? "Latest: a photo" : latest.kind === "link" ? `Latest: ${esc(latest.url)}` : `Latest: ${esc((latest.text || "").slice(0, 80))}`) + ` · ${ago(latest.created)}` : "Nothing waiting.";
   const cfg = getConfig();
   return `<section class="pn work span12">${head("B.01", "Continue", greeting())}
-      ${cards ? `<div class="cards">${cards}</div>` : `<p class="empty">No projects on this device yet. Start one in Generative, Image or Sketchbook, or Sync to bring your work from GitHub.</p>`}
-      <div class="row" style="padding:0 16px 20px"><button class="btn small" data-act="open-gen">All Generative projects</button><button class="btn small" data-act="open-img">All Image projects</button><button class="btn small" data-act="go" data-v="sketchbook">All sketches</button></div></section>
-    <section class="pn zone span4">${head("C.01", "Inbox")}<div class="body">
-      <div class="stat"><span class="v">${S.items.length}</span><span class="u">items to file</span></div><p class="t">${latestTxt}</p>
-      <button class="link" data-act="go" data-v="inbox">Open inbox ↗</button></div></section>
+      ${cards ? `<div class="cards">${cards}</div>` : `<p class="empty">No projects on this device yet. Start one in Generative or Image, or Sync to bring your work from GitHub.</p>`}
+      <div class="row" style="padding:0 16px 20px"><button class="btn small" data-act="open-gen">All Generative projects</button><button class="btn small" data-act="open-img">All Image projects</button><button class="btn small" data-act="open-board">Board</button><button class="btn small" data-act="go" data-v="gallery">Gallery</button></div></section>
+    <section class="pn zone span4">${head("C.01", "Gallery")}<div class="body">
+      <div class="stat"><span class="v">${S.mods.gallery}</span><span class="u">artworks</span></div><p class="t">${S.latestArt ? `Latest: ${esc(S.latestArt.title)} · ${esc(S.latestArt.project)} · ${ago(S.latestArt.created)}` : "Exports from Generative and Image land here."}</p>
+      <button class="link" data-act="go" data-v="gallery">Open Gallery ↗</button></div></section>
     <section class="pn zone span4">${head("C.02", "Sync")}<div class="body">
       <div class="stat"><span class="v" data-pending>…</span><span class="u">changes waiting</span></div>
       <p class="t">${cfg ? `GitHub: ${esc(cfg.repo)}<br>Last sync ${lastSync() ? `${ago(lastSync())}, ${clock(lastSync())}` : "not yet on this device"}` : "Sync is not set up on this device."}</p>
@@ -271,6 +269,9 @@ function viewSettings() {
           <div class="field"><label for="b-secret">Client secret${boardConn() ? " (saved; paste a new one to replace it)" : ""}</label><input id="b-secret" name="secret" type="password" autocomplete="off" placeholder="${boardConn() ? "••••••••" : "Shown once when the token is made"}"></div>
           <div class="row" style="grid-column:1 / -1"><button class="btn primary" type="submit">Save and test</button>${boardConn() ? '<button class="btn danger" type="button" data-act="board-off">Remove from this device</button>' : ""}<span class="m muted" data-btest></span></div>
         </form>
+        ${S.moves.sketches + S.moves.inbox + S.moves.editions ? `<span class="m" style="margin-top:12px">Moving older modules</span>
+        <p class="t">Sketchbook and Inbox are now part of the Board, and Editions part of the Gallery. Move what you have; the old records stay on this device until you clear them.</p>
+        <div class="row">${S.moves.sketches ? `<button class="btn" data-act="move" data-v="sketches">Move ${S.moves.sketches} sketch${S.moves.sketches === 1 ? "" : "es"} to a board</button>` : ""}${S.moves.inbox ? `<button class="btn" data-act="move" data-v="inbox">Move ${S.moves.inbox} Inbox item${S.moves.inbox === 1 ? "" : "s"} to a board</button>` : ""}${S.moves.editions ? `<button class="btn" data-act="move" data-v="editions">Move ${S.moves.editions} edition${S.moves.editions === 1 ? "" : "s"} into the Gallery</button>` : ""}</div>` : ""}
         <span class="m" style="margin-top:12px">Appearance</span>
         <div class="row"><button class="btn ${getTheme() === "light" ? "primary" : ""}" data-act="theme-set" data-t="light">Light</button><button class="btn ${getTheme() === "dark" ? "primary" : ""}" data-act="theme-set" data-t="dark">Dark</button><span class="t">Applies to Studio and every module on this device.</span></div>
         <span class="m" style="margin-top:12px">Install</span>
@@ -314,6 +315,8 @@ async function syncNow() {
     const reps: Awaited<ReturnType<typeof syncCollection>>[] = []; for (const n of STORES) reps.push(await syncCollection(n));
     const sum = (k: "sent" | "received" | "copies") => reps.reduce((t, x) => t + x[k], 0);
     const ib = { sent: sum("sent"), received: sum("received"), copies: sum("copies") }, sk = { sent: 0, received: 0, copies: 0 }, lb = sk;
+    const gf = await uploadPending((m) => toast(m, 2000));
+    if (gf.failed) toast(`${gf.failed} Gallery file(s) could not be uploaded; they stay on this device and are tried again next Sync.`, 8000);
     localStorage.setItem("appls.lastSync", String(Date.now()));
     const parts = [r.sent && `${r.sent} sent`, r.received && `${r.received} updated`, r.added && `${r.added} new`, r.removed && `${r.removed} removed`, ib.sent + sk.sent + lb.sent && `${ib.sent + sk.sent + lb.sent} items sent`, ib.received + sk.received + lb.received && `${ib.received + sk.received + lb.received} items received`].filter(Boolean);
     if (ib.copies + sk.copies + lb.copies) toast(`Changed on both devices: ${ib.copies + sk.copies + lb.copies} item(s) kept twice, marked “(other device)”.`, 8000);
@@ -337,15 +340,14 @@ function options(): Opt[] {
     { group: "Go to", label: "Contact Sheet", hint: S.csCount === null ? "Photo library (PC)" : `${S.csCount} photos`, run: () => openContactSheet() },
     { group: "Go to", label: "Sketchbook", hint: `${S.sketches.length} sketches`, run: () => go("sketchbook") },
     { group: "Go to", label: "Library", hint: `${S.lib.length} items`, run: () => go("library") },
-    { group: "Actions", label: "New sketch, infinite sheet", hint: "Sketchbook", run: () => createSketch("inf") },
-    { group: "Actions", label: "New sketch, A4 portrait", hint: "Sketchbook", run: () => createSketch("a4p") },
     { group: "Actions", label: "Colour wheel", hint: "Library", run: () => { S.libTab = "wheel"; localStorage.setItem("studio.libTab", "wheel"); go("library"); } },
     { group: "Actions", label: "New sketch, A4 landscape", hint: "Sketchbook", run: () => createSketch("a4l") },
     { group: "Actions", label: "New palette", hint: "Library", run: () => { S.libTab = "palette"; addLib("palette"); } },
     { group: "Go to", label: "Inbox", hint: `${S.items.length} items`, run: () => go("inbox") },
     { group: "Go to", label: "Settings", hint: "Sync, theme, install", run: () => go("settings") },
     { group: "Actions", label: "Sync now", hint: "Projects and Inbox", run: () => syncNow() },
-    { group: "Actions", label: "Capture a note or link", hint: "Inbox", run: () => { go("inbox"); setTimeout(() => (document.getElementById("ib-text") as HTMLTextAreaElement | null)?.focus(), 50); } },
+    { group: "Go to", label: "Gallery", hint: `${S.mods.gallery} artworks`, run: () => go("gallery") },
+    { group: "Go to", label: "Plot log", hint: `${S.mods.plots} plots`, run: () => go("plotlog") },
     { group: "Actions", label: "Add photos to Inbox", hint: "Inbox", run: () => { go("inbox"); setTimeout(() => (document.getElementById("ib-photo") as HTMLInputElement | null)?.click(), 50); } },
     { group: "Actions", label: "New Generative project", hint: "Opens the project gallery", run: () => openGenerative() },
     { group: "Actions", label: "New Image project", hint: "Opens the project gallery", run: () => openImage() },
@@ -416,6 +418,11 @@ app.addEventListener("click", async (e) => {
   else if (act === "open-work") { const w = S.works[+b.dataset.i!]; if (w) openWork(w); }
   else if (act === "open-sketch") openSketch(b.dataset.id!);
   else if (act === "sk-new") createSketch(b.dataset.v!);
+  else if (act === "move") {
+    const v = b.dataset.v; (b as HTMLButtonElement).disabled = true; b.textContent = "Moving…";
+    try { const m = v === "sketches" ? await sketchesToBoard() : v === "inbox" ? await inboxToBoard() : await editionsToGallery(); toast(m, 8000); S.moves = await pendingMoves(); S.mods = await countMods(); render(); loadPending(); }
+    catch (err) { toast((err as Error).message, 9000); render(); }
+  }
   else if (act === "sk-del") { const k = S.sketches.find((x) => x.id === b.dataset.id); if (k && confirm(`Delete “${k.name}” on all devices?`)) { await sketches.remove(k.id); await refresh(); loadPending(); toast(`“${k.name}” deleted.`); } }
   else if (act === "lib-bcopy" || act === "lib-bdup") {
     const p = S.built.palettes.find((x) => x.id === b.dataset.id); if (!p) return;

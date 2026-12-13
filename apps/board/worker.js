@@ -1,13 +1,15 @@
 // Personal Project Dashboard: Cloudflare Worker
 // Serves the board app, stores board data in D1 (binding: DB) and images in R2 (binding: BUCKET).
-// Paste this whole file into the Worker editor in the Cloudflare dashboard. Build 202612141200.
+// Paste this whole file into the Worker editor in the Cloudflare dashboard. Build 202612141400.
 // 13 Dec 2026: APPLS Studio (wojtkiewicz-michal.github.io/appls-studio/board/) may call /api from its own address.
 // Access still guards everything: Studio sends a Cloudflare Access service token with each request.
 // 14 Dec 2026: Instagram publishing for Studio's Publish module. Account tokens are kept in D1 (table ig_accounts) and
 // never sent back to a browser. Pictures for a post are put in R2 under pub/<random>.jpg and served at /pub/<random>.jpg
 // for Instagram to fetch (that one path is the only thing Access lets through; see Studio's setup notes), then deleted.
+// 14 Dec 2026: Studio's Gallery keeps full files (images, SVG, MP4 video up to 95 MB) in R2 through /api/assets.
+// Videos for Instagram are not copied: a one-time link /pub/<random>.mp4 points at the Gallery file until published.
 
-const VERSION = '202612141200';
+const VERSION = '202612141400';
 // Two kinds of Meta token: Instagram Login (graph.instagram.com, Instagram User token) and Unified Login, which new apps
 // get (graph.facebook.com, Business Integration System User token, accounts from /me/assigned_instagram_accounts).
 const HOSTS = { instagram: 'https://graph.instagram.com', facebook: 'https://graph.facebook.com' };
@@ -89,13 +91,15 @@ async function assets(req, env, id) {
   if (!env.BUCKET) return json({ error: 'Image storage not connected' }, 503);
   if (!ID_RE.test(id)) return json({ error: 'Bad id' }, 400);
   if (req.method === 'PUT') {
+    const type = (req.headers.get('content-type') || 'application/octet-stream').split(';')[0];
+    const media = /^(image\/(jpeg|png|webp|gif|svg\+xml)|video\/(mp4|quicktime|webm)|audio\/(wav|x-wav|mpeg))$/.test(type);
+    if (!media) return json({ error: 'Only pictures, SVG, video and sound are stored' }, 415);
     const buf = await req.arrayBuffer();
-    if (buf.byteLength > 25 * 1024 * 1024) return json({ error: 'File too large' }, 413);
-    const type = req.headers.get('content-type') || 'application/octet-stream';
-    if (!/^image\/(jpeg|png|webp|gif)$/.test(type)) return json({ error: 'Only images are stored' }, 415);
+    if (buf.byteLength > (type.startsWith('image/') && type !== 'image/svg+xml' ? 25 : 95) * 1024 * 1024) return json({ error: 'File too large' }, 413);
     await env.BUCKET.put(id, buf, { httpMetadata: { contentType: type } });
     return json({ ok: true });
   }
+  if (req.method === 'DELETE') { await env.BUCKET.delete(id); return json({ ok: true }); }
   if (req.method === 'GET') {
     const obj = await env.BUCKET.get(id);
     if (!obj) return json({ error: 'Not found' }, 404);
@@ -122,6 +126,15 @@ async function linkTitle(url) {
     const title = t.replace(/&amp;/g, '&').replace(/&#39;|&apos;/g, "'").replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&#(\d+);/g, (_, n) => String.fromCharCode(+n)).replace(/\s+/g, ' ').trim().slice(0, 200);
     return json({ title });
   } catch { return json({ title: '' }); }
+}
+
+// one-time public links to Gallery videos, for Instagram to fetch (removed after publishing, or after 2 days)
+let pubReady = false;
+async function pubSchema(db) {
+  if (pubReady) return;
+  await db.prepare('CREATE TABLE IF NOT EXISTS pub_links (token TEXT PRIMARY KEY, asset TEXT NOT NULL, created INTEGER NOT NULL)').run();
+  await db.prepare('DELETE FROM pub_links WHERE created < ?1').bind(Date.now() - 2 * 86400000).run();
+  pubReady = true;
 }
 
 // ---------- Instagram (Instagram API with Instagram Login: professional accounts)
@@ -201,26 +214,42 @@ async function instagram(req, env, url, p) {
       return json({ ok: true });
     }
     // 1. pictures in, containers made: { account, caption, images: [base64 JPEG, ...] } (1 to 10)
+    // items: [{ image: base64 JPEG } | { video: Gallery asset key }]; kind: 'feed' (post or carousel) or 'reel'
     if (p === 'ig/prepare' && req.method === 'POST') {
       if (!env.BUCKET) return json({ error: 'Image storage not connected' }, 503);
       const b = await req.json();
       const acc = await igAccount(env, b.account);
-      const imgs = Array.isArray(b.images) ? b.images.slice(0, 10) : [];
-      if (!imgs.length) return json({ error: 'No pictures.' }, 400);
+      const items = (Array.isArray(b.items) ? b.items : (Array.isArray(b.images) ? b.images.map((x) => ({ image: x })) : [])).slice(0, 10);
+      if (!items.length) return json({ error: 'Nothing to post.' }, 400);
       const caption = String(b.caption || '').slice(0, 2200);
-      const origin = url.origin, keys = [], ids = [];
-      for (const b64 of imgs) {
-        const key = 'pub/' + crypto.randomUUID().replace(/-/g, '') + '.jpg';
-        await env.BUCKET.put(key, Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)), { httpMetadata: { contentType: 'image/jpeg' } });
-        keys.push(key);
+      const origin = url.origin, keys = [], urls = [];
+      await pubSchema(env.DB);
+      for (const it of items) {
+        const tok = crypto.randomUUID().replace(/-/g, '');
+        if (it.video) {
+          if (!ID_RE.test(String(it.video)) || !(await env.BUCKET.head(String(it.video)))) return json({ error: 'The video is not in storage yet. Sync Studio, then try again.' }, 400);
+          await env.DB.prepare('INSERT INTO pub_links (token, asset, created) VALUES (?1, ?2, ?3)').bind(tok, String(it.video), Date.now()).run();
+          keys.push('pub/' + tok + '.mp4'); urls.push({ video: `${origin}/pub/${tok}.mp4` });
+        } else {
+          const key = 'pub/' + tok + '.jpg';
+          await env.BUCKET.put(key, Uint8Array.from(atob(it.image), (c) => c.charCodeAt(0)), { httpMetadata: { contentType: 'image/jpeg' } });
+          keys.push(key); urls.push({ image: `${origin}/${key}` });
+        }
       }
-      if (keys.length === 1) {
-        const c = await igPost(`/${IG_V}/${acc.id}/media`, { image_url: `${origin}/${keys[0]}`, caption, access_token: acc.token }, acc.host);
+      if (b.kind === 'reel') {
+        if (urls.length !== 1 || !urls[0].video) return json({ error: 'A reel is one video.' }, 400);
+        const c = await igPost(`/${IG_V}/${acc.id}/media`, { media_type: 'REELS', video_url: urls[0].video, caption, share_to_feed: 'true', access_token: acc.token }, acc.host);
         return json({ container: c.id, keys });
       }
-      for (const k of keys) ids.push((await igPost(`/${IG_V}/${acc.id}/media`, { image_url: `${origin}/${k}`, is_carousel_item: 'true', access_token: acc.token }, acc.host)).id);
+      if (urls.length === 1) {
+        const one = urls[0].video ? { media_type: 'REELS', video_url: urls[0].video, share_to_feed: 'true' } : { image_url: urls[0].image };
+        const c = await igPost(`/${IG_V}/${acc.id}/media`, { ...one, caption, access_token: acc.token }, acc.host);
+        return json({ container: c.id, keys });
+      }
+      const ids = [];
+      for (const u of urls) ids.push((await igPost(`/${IG_V}/${acc.id}/media`, { ...(u.video ? { media_type: 'VIDEO', video_url: u.video } : { image_url: u.image }), is_carousel_item: 'true', access_token: acc.token }, acc.host)).id);
       const c = await igPost(`/${IG_V}/${acc.id}/media`, { media_type: 'CAROUSEL', children: ids.join(','), caption, access_token: acc.token }, acc.host);
-      return json({ container: c.id, keys });
+      return json({ container: c.id, children: ids, keys });
     }
     // 2. is it ready?
     if (p === 'ig/status' && req.method === 'GET') {
@@ -235,7 +264,12 @@ async function instagram(req, env, url, p) {
       const m = await igPost(`/${IG_V}/${acc.id}/media_publish`, { creation_id: String(b.container), access_token: acc.token }, acc.host);
       let permalink = '';
       try { permalink = (await igGet(`/${IG_V}/` + m.id, { fields: 'permalink', access_token: acc.token }, acc.host)).permalink || ''; } catch {}
-      if (env.BUCKET) for (const k of (b.keys || [])) if (/^pub\/[a-f0-9]{32}\.jpg$/.test(k)) { try { await env.BUCKET.delete(k); } catch {} }
+      for (const k of (b.keys || [])) {
+        try {
+          if (/^pub\/[a-f0-9]{32}\.jpg$/.test(k) && env.BUCKET) await env.BUCKET.delete(k);
+          if (/^pub\/[a-f0-9]{32}\.mp4$/.test(k)) await env.DB.prepare('DELETE FROM pub_links WHERE token = ?1').bind(k.slice(4, 36)).run();
+        } catch {}
+      }
       return json({ ok: true, id: m.id, permalink });
     }
   } catch (e) { return json({ error: String((e && e.message) || e) }, 502); }
@@ -276,6 +310,20 @@ export default {
         return withCors(req, await api(req, env, url));
       }
       // public copies of post pictures, only while Instagram fetches them
+      if (p.startsWith('/pub/') && (req.method === 'GET' || req.method === 'HEAD') && /^\/pub\/[a-f0-9]{32}\.mp4$/.test(p) && env.BUCKET && env.DB) {
+        await pubSchema(env.DB);
+        const row = await env.DB.prepare('SELECT asset FROM pub_links WHERE token = ?1').bind(p.slice(5, 37)).first();
+        if (!row) return new Response('Not found', { status: 404 });
+        const range = req.headers.get('range');
+        const obj = await env.BUCKET.get(row.asset, range ? { range: req.headers } : {});
+        if (!obj) return new Response('Not found', { status: 404 });
+        const h = { 'content-type': obj.httpMetadata?.contentType || 'video/mp4', 'accept-ranges': 'bytes', 'cache-control': 'no-store' };
+        if (range && obj.range) {
+          const st = obj.range.offset ?? 0, len = obj.range.length ?? (obj.size - st);
+          return new Response(req.method === 'HEAD' ? null : obj.body, { status: 206, headers: { ...h, 'content-range': `bytes ${st}-${st + len - 1}/${obj.size}`, 'content-length': String(len) } });
+        }
+        return new Response(req.method === 'HEAD' ? null : obj.body, { headers: { ...h, 'content-length': String(obj.size) } });
+      }
       if (p.startsWith('/pub/') && req.method === 'GET') {
         if (!env.BUCKET || !/^\/pub\/[a-f0-9]{32}\.jpg$/.test(p)) return new Response('Not found', { status: 404 });
         const obj = await env.BUCKET.get(p.slice(1));

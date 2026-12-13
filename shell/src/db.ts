@@ -1,13 +1,15 @@
 // Studio's own storage on this device: Inbox, Sketchbook, Library, Editions, Plot log and Publish (IndexedDB "appls-studio").
 const DB = "appls-studio";
-export const STORES = ["inbox", "sketches", "library", "editions", "plots", "posts", "media"] as const;
+export const STORES = ["inbox", "sketches", "library", "editions", "plots", "posts", "media", "gallery", "galleryfiles"] as const;
+/** Synced to appls-projects; "galleryfiles" is this device's cache of full Gallery files (those live in R2 through the Worker). */
+export const SYNCED = ["inbox", "sketches", "library", "editions", "plots", "posts", "media", "gallery"] as const;
 export type StoreName = (typeof STORES)[number];
 
 let dbp: Promise<IDBDatabase> | null = null;
 function open(): Promise<IDBDatabase> {
   if (dbp) return dbp;
   dbp = new Promise((resolve, reject) => {
-    const r = indexedDB.open(DB, 3);
+    const r = indexedDB.open(DB, 4);
     r.onupgradeneeded = () => { for (const s of STORES) if (!r.result.objectStoreNames.contains(s)) r.result.createObjectStore(s, { keyPath: "id" }); };
     r.onsuccess = () => { r.result.onversionchange = () => { r.result.close(); dbp = null; }; resolve(r.result); };
     r.onerror = () => { dbp = null; reject(r.error); };

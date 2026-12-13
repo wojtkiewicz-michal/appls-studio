@@ -4,7 +4,8 @@ import type { Project } from "../model";
 import type { Scene } from "../effects/types";
 import type { Renderer } from "../render/gl";
 import { slug } from "../store";
-import { projectFolder } from "../project";
+import { projectFolder, fullName } from "../project";
+import { addToGallery, uploadPending } from "../../../../shell/src/gallery-store";
 import { renderStill, stillSize } from "../export/still";
 import { renderVideo, videoSize, videoSupported } from "../export/video";
 import { canUseFolder, chooseFolder, deliver, ensureFolderPermission, fmtBytes, loadFolder, openOutput, type Saved } from "../export/save";
@@ -102,7 +103,11 @@ export function openExport(o: ExportCtx) {
       () => `${o.seconds} s · ${vs()}`),
     row("settings", "Settings", "JSON with the seed and every parameter; load it in any project", () => [], () => "json"),
   ];
-  body.append(dest, h("section", { style: "display:flex;flex-direction:column;gap:4px" }, [h("span", { class: "label", style: "margin-bottom:6px" }, "Files"), ...fileRows]));
+  const toGal = h("input", { type: "checkbox" }) as HTMLInputElement;
+  toGal.checked = localStorage.getItem("appls.toGallery") !== "0";
+  toGal.onchange = () => localStorage.setItem("appls.toGallery", toGal.checked ? "1" : "0");
+  const galRow = h("label", { style: "display:flex;gap:8px;align-items:center;font-size:13px" }, [toGal, h("span", {}, "Add to Studio Gallery"), h("span", { class: "muted", style: "font-size:12px" }, "filed under this project")]);
+  body.append(dest, h("section", { style: "display:flex;flex-direction:column;gap:4px" }, [h("span", { class: "label", style: "margin-bottom:6px" }, "Files"), ...fileRows]), galRow);
   const results = h("section", { style: "display:flex;flex-direction:column;gap:10px" });
   body.append(results);
 
@@ -178,6 +183,10 @@ export function openExport(o: ExportCtx) {
         const saved: Saved = await out.finish();
         bar.style.width = "100%";
         status.textContent = `${fmtBytes(saved.bytes)} · ${((performance.now() - t0) / 1000).toFixed(1)} s${info ? " · " + info : ""}`;
+        if (toGal.checked && /^(image|video)\//.test(job.mime)) {
+          try { const blob = saved.blob || (saved.read ? await saved.read() : null); if (blob) { await addToGallery({ blob, name: job.name, type: job.mime, project: fullName(p), projectId: p.id, source: "image", title: `${p.name} · ${job.kind}` }); actions.append(h("span", { class: "mono muted" }, "In Gallery")); uploadPending().catch(() => {}); } }
+          catch { actions.append(h("span", { class: "mono muted" }, "Not added to Gallery")); }
+        }
         if (saved.path) actions.append(h("span", { class: "mono muted" }, "Saved to folder"));
         else {
           const b = h("button", { class: "btn small primary" }, "Save");
