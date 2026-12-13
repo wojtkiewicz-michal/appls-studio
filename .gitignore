@@ -1,0 +1,7 @@
+node_modules
+dist
+.DS_Store
+shared/fonts
+shell/public/icons
+apps/*/src/fonts
+apps/*/public/icons

@@ -1,0 +1,335 @@
+// APPLS Studio shell: home, Inbox, search (⌘K), one sync for everything, settings.
+// Modules live in their own folders (generative/, image/) and share this device's storage and the GitHub sync.
+import { applyTheme, getTheme, setTheme } from "../../shared/theme";
+import "./styles.css";
+import { store as genStore } from "../../apps/generative/src/store";
+import { fullName as genName } from "../../apps/generative/src/project";
+import { getConfig, setConfig, syncAll, pendingCount, testConfig, type SyncConfig } from "../../apps/generative/src/sync";
+import { store as imgStore } from "../../apps/image/src/store";
+import { tagOf as imgTag } from "../../apps/image/src/project";
+import { inbox, preparePhoto, syncInbox, pendingInbox, device, newId, type InboxItem } from "./inbox";
+
+declare const __BUILD__: string;
+const VERSION = "1.0 · " + __BUILD__;
+const app = document.getElementById("app")!;
+applyTheme();
+
+type View = "home" | "inbox" | "settings";
+interface Work { module: "generative" | "image"; id: string; name: string; updated: number; thumb?: string }
+const S = {
+  view: (location.hash.replace("#", "") as View) || "home",
+  works: [] as Work[], genCount: 0, imgCount: 0,
+  items: [] as InboxItem[],
+  pending: null as number | null,
+  syncing: false,
+  storage: "" as string, persisted: false,
+};
+
+// ---------------------------------------------------------------- helpers
+const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+const pad = (n: number) => String(n).padStart(2, "0");
+const ago = (t: number) => {
+  if (!t) return "never";
+  const s = (Date.now() - t) / 1000;
+  if (s < 60) return "just now"; if (s < 3600) return `${Math.floor(s / 60)} min ago`; if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
+  const d = new Date(t); return d.toLocaleDateString("en-GB", { day: "numeric", month: "short" });
+};
+const clock = (t: number) => (t ? new Date(t).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" }) : "—");
+const lastSync = () => Number(localStorage.getItem("appls.lastSync") || 0);
+const greeting = () => { const h = new Date().getHours(); return h < 12 ? "Good morning, Michal" : h < 18 ? "Good afternoon, Michal" : "Good evening, Michal"; };
+function toast(msg: string, ms = 5000) {
+  const t = document.createElement("div"); t.className = "toast"; t.setAttribute("role", "status"); t.textContent = msg;
+  document.body.appendChild(t); setTimeout(() => t.remove(), ms);
+}
+const icon = { search: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="7" cy="7" r="5"/><path d="M11 11l3.5 3.5"/></svg>',
+  theme: '<svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor"/><path d="M8 1.5a6.5 6.5 0 0 1 0 13z" fill="currentColor"/></svg>' };
+
+// ---------------------------------------------------------------- opening modules
+function openGenerative(id?: string) {
+  if (id) { localStorage.setItem("appls.current", id); localStorage.setItem("appls.mode", "studio"); }
+  else localStorage.setItem("appls.mode", "gallery");
+  location.href = "./generative/";
+}
+function openImage(id?: string) {
+  if (id) { localStorage.setItem("applsimg.last", id); localStorage.setItem("applsimg.mode", "studio"); }
+  else localStorage.setItem("applsimg.mode", "gallery");
+  location.href = "./image/";
+}
+const openWork = (w: Work) => (w.module === "generative" ? openGenerative(w.id) : openImage(w.id));
+
+// ---------------------------------------------------------------- data
+async function loadData() {
+  const [gen, img, items] = await Promise.all([genStore.list().catch(() => []), imgStore.list().catch(() => []), inbox.list().catch(() => [])]);
+  S.genCount = gen.length; S.imgCount = img.length; S.items = items;
+  S.works = [
+    ...gen.map((p) => ({ module: "generative" as const, id: p.id, name: genName(p), updated: p.updated, thumb: p.thumb })),
+    ...img.map((p) => ({ module: "image" as const, id: p.id, name: `${imgTag(p)} ${p.name}`, updated: p.updated, thumb: p.thumb })),
+  ].sort((a, b) => b.updated - a.updated);
+  try {
+    const e = await navigator.storage?.estimate?.(); if (e?.usage !== undefined) S.storage = (e.usage / 1048576).toFixed(e.usage > 1048576 * 100 ? 0 : 1) + " MB";
+    S.persisted = (await navigator.storage?.persisted?.()) ?? false;
+  } catch { /* not available */ }
+}
+async function loadPending() {
+  try { S.pending = getConfig() ? (await pendingCount()) + (await pendingInbox()) : null; } catch { S.pending = null; }
+  updateCounters();
+}
+
+// ---------------------------------------------------------------- render
+const viewName = { home: "Home", inbox: "Inbox", settings: "Settings" };
+function render() {
+  const later = [["Sketchbook", "R2"], ["Library", "R2"], ["Board", "R3"], ["Editions", "R3"], ["Plot log", "R3"], ["Publish", "R3"]];
+  app.innerHTML = `<div class="sheet"><div class="layout">
+    <header class="top">
+      <button class="search" data-act="palette" aria-label="Search or run a command">${icon.search}<span>Search everything or type a command</span><span class="m" style="margin-left:auto">⌘K</span></button>
+      <button class="btn" data-act="go" data-v="inbox">Capture</button>
+      <button class="btn" data-act="theme" aria-label="Switch theme">${icon.theme}<span>${getTheme() === "dark" ? "Light" : "Dark"}</span></button>
+      <button class="btn primary" data-act="sync" data-sync>Sync</button>
+    </header>
+    <aside class="pn rail">
+      <div class="head"><span class="c">A</span><span class="t">Studio</span></div>
+      <nav aria-label="Modules">
+        <button class="item" data-act="go" data-v="home" ${S.view === "home" ? 'aria-current="page"' : ""}><span class="n">00</span><span>Home</span><span class="x"></span></button>
+        <button class="item" data-act="open-gen"><span class="n">01</span><span>Generative</span><span class="x">${S.genCount}</span></button>
+        <button class="item" data-act="open-img"><span class="n">02</span><span>Image</span><span class="x">${S.imgCount}</span></button>
+        <button class="item" data-act="go" data-v="inbox" ${S.view === "inbox" ? 'aria-current="page"' : ""}><span class="n">03</span><span>Inbox</span><span class="x" data-inbox-count>${S.items.length}</span></button>
+        <div class="group m muted">Coming</div>
+        ${later.map(([n, r], i) => `<div class="item later" aria-disabled="true"><span class="n">${pad(i + 4)}</span><span>${n}</span><span class="x">${r}</span></div>`).join("")}
+        <button class="item" data-act="go" data-v="settings" ${S.view === "settings" ? 'aria-current="page"' : ""}><span class="n">99</span><span>Settings</span><span class="x"></span></button>
+      </nav>
+      <div class="tblock"><div class="cells">
+        <div class="cell"><div class="m">Sheet</div><div>${viewName[S.view]}</div></div>
+        <div class="cell"><div class="m">Rev</div><div>1.0</div></div>
+        <div class="cell"><div class="m">Sync</div><div data-pending-short>—</div></div>
+        <div class="cell"><div class="m">Last</div><div>${clock(lastSync())}</div></div>
+      </div><div class="name">APPLS Studio</div></div>
+    </aside>
+    <main class="main" id="main" aria-label="${viewName[S.view]}">${S.view === "inbox" ? viewInbox() : S.view === "settings" ? viewSettings() : viewHome()}</main>
+  </div></div>`;
+  updateCounters();
+}
+function updateCounters() {
+  const n = S.pending;
+  const sb = app.querySelector<HTMLButtonElement>("[data-sync]");
+  if (sb) { sb.disabled = S.syncing; sb.textContent = S.syncing ? "Syncing…" : !getConfig() ? "Set up sync" : n ? `Sync · ${n}` : "Sync"; }
+  const ps = app.querySelector("[data-pending-short]"); if (ps) ps.textContent = !getConfig() ? "Off" : n === null ? "…" : n ? `${n} waiting` : "Up to date";
+  const pv = app.querySelector("[data-pending]"); if (pv) pv.textContent = !getConfig() ? "–" : n === null ? "…" : String(n);
+}
+const head = (c: string, t: string, r = "") => `<div class="head"><span class="c">${c}</span><span class="t">${t}</span>${r ? `<span class="r m">${r}</span>` : ""}</div>`;
+function viewHome() {
+  const works = S.works.slice(0, 8);
+  const cards = works.map((w, i) => `<button class="card" data-act="open-work" data-i="${i}" aria-label="Open ${esc(w.name)}">
+      <div class="img">${w.thumb ? `<img src="${esc(w.thumb)}" alt="">` : ""}</div>
+      <div class="cap"><span class="no">${pad(i + 1)}</span><div class="tx"><div>${esc(w.name)}</div><div class="m muted" style="font-size:11px;margin-top:2px">${w.module === "generative" ? "Generative" : "Image"} · ${ago(w.updated)}</div></div></div></button>`).join("");
+  const latest = S.items[0];
+  const latestTxt = latest ? (latest.kind === "photo" ? "Latest: a photo" : latest.kind === "link" ? `Latest: ${esc(latest.url)}` : `Latest: ${esc((latest.text || "").slice(0, 80))}`) + ` · ${ago(latest.created)}` : "Nothing waiting.";
+  const cfg = getConfig();
+  return `<section class="pn work span12">${head("B.01", "Continue", greeting())}
+      ${cards ? `<div class="cards">${cards}</div>` : `<p class="empty">No projects on this device yet. Open Generative or Image to start one, or Sync to bring your projects from GitHub.</p>`}
+      <div class="row" style="padding:0 16px 20px"><button class="btn small" data-act="open-gen">All Generative projects</button><button class="btn small" data-act="open-img">All Image projects</button></div></section>
+    <section class="pn zone span4">${head("C.01", "Inbox")}<div class="body">
+      <div class="stat"><span class="v">${S.items.length}</span><span class="u">items to file</span></div><p class="t">${latestTxt}</p>
+      <button class="link" data-act="go" data-v="inbox">Open inbox ↗</button></div></section>
+    <section class="pn zone span4">${head("C.02", "Sync")}<div class="body">
+      <div class="stat"><span class="v" data-pending>…</span><span class="u">changes waiting</span></div>
+      <p class="t">${cfg ? `GitHub: ${esc(cfg.repo)}<br>Last sync ${lastSync() ? `${ago(lastSync())}, ${clock(lastSync())}` : "not yet on this device"}` : "Sync is not set up on this device."}</p>
+      <button class="link" data-act="${cfg ? "sync" : "go"}" data-v="settings">${cfg ? "Sync now" : "Set up sync"} ↗</button></div></section>
+    <section class="pn zone span4">${head("C.03", "This device")}<div class="body">
+      <div class="stat"><span class="v">${esc(S.storage.split(" ")[0] || "–")}</span><span class="u">${S.storage ? "MB stored" : "storage"}</span></div>
+      <p class="t">${navigator.serviceWorker?.controller ? "Works offline" : "Opens offline after this first visit"} · ${S.persisted ? "storage kept" : "storage may be cleared by the browser; sync to keep a copy"}<br>Version ${esc(VERSION)}</p>
+      <button class="link" data-act="go" data-v="settings">Settings ↗</button></div></section>`;
+}
+function viewInbox() {
+  const list = S.items.map((i) => {
+    const img = i.kind === "photo" && i.blob ? `<div class="img"><img data-blob="${esc(i.id)}" alt="Photo from ${esc(i.device || "device")}"></div>` : "";
+    const body = i.kind === "link" ? `<a href="${esc(i.url)}" target="_blank" rel="noopener">${esc(i.url)}</a>${i.text ? `<p>${esc(i.text)}</p>` : ""}` : i.text ? `<p>${esc(i.text)}</p>` : "";
+    const acts = [
+      i.kind === "photo" ? `<button class="btn small" data-act="ib-download" data-id="${esc(i.id)}">Download</button>` : "",
+      i.kind !== "photo" ? `<button class="btn small" data-act="ib-copy" data-id="${esc(i.id)}">Copy</button>` : "",
+      `<button class="btn small danger" data-act="ib-delete" data-id="${esc(i.id)}">Delete</button>`,
+    ].join("");
+    return `<div class="note">${img}<div class="tx"><span class="m muted" style="font-size:11px">${i.kind} · ${esc(i.device || "")} · ${ago(i.created)}${i.synced ? "" : " · not synced"}</span>${body}</div><div class="act">${acts}</div></div>`;
+  }).join("");
+  return `<section class="pn work span12">${head("B.01", "Capture", "Photos, links and notes")}
+      <div class="body"><div class="grid2">
+        <div class="field"><span class="m muted">Photos</span><label class="drop" data-drop for="ib-photo">Drop photos here, or tap to choose or take one.<br><span class="m">Resized to 2400 px on this device</span></label><input id="ib-photo" type="file" accept="image/*" multiple hidden data-photo></div>
+        <form class="field" data-form="note"><label for="ib-text">Note or link</label><textarea id="ib-text" name="text" placeholder="An idea, a reference, or paste a link"></textarea><div class="row"><button class="btn" type="submit">Add to Inbox</button></div></form>
+      </div></div></section>
+    <section class="pn work span12">${head("B.02", "Inbox", `${S.items.length} items · filing into Library arrives in release 2`)}
+      ${list ? `<div class="inbox-list">${list}</div>` : `<p class="empty">The Inbox is empty. Anything captured here on the iPad appears on the PC after a sync, and the other way round.</p>`}</section>`;
+}
+function viewSettings() {
+  const c = getConfig() || { repo: "wojtkiewicz-michal/appls-projects", branch: "main", token: "" };
+  return `<section class="pn work span12">${head("A.99", "Settings")}
+      <div class="body" style="max-width:860px">
+        <span class="m">Sync with GitHub</span>
+        <p class="t">One connection for everything in Studio: projects, variations, assets and the Inbox. It is the same connection Generative uses, so if Generative already syncs on this device, there is nothing to do here.</p>
+        <form class="grid2" data-form="sync">
+          <div class="field"><label for="s-repo">Repository</label><input id="s-repo" name="repo" value="${esc(c.repo)}" autocomplete="off"></div>
+          <div class="field"><label for="s-branch">Branch</label><input id="s-branch" name="branch" value="${esc(c.branch)}" autocomplete="off"></div>
+          <div class="field" style="grid-column:1 / -1"><label for="s-token">Access token${c.token ? " (saved; paste a new one to replace it)" : ""}</label><input id="s-token" name="token" type="password" autocomplete="off" placeholder="${c.token ? "••••••••" : "Fine-grained token: appls-projects only, Contents read and write"}"></div>
+          <div class="row" style="grid-column:1 / -1"><button class="btn primary" type="submit">Save and test</button>${getConfig() ? '<button class="btn danger" type="button" data-act="sync-off">Turn off sync on this device</button>' : ""}<span class="m muted" data-test></span></div>
+        </form>
+        <span class="m" style="margin-top:12px">Appearance</span>
+        <div class="row"><button class="btn ${getTheme() === "light" ? "primary" : ""}" data-act="theme-set" data-t="light">Light</button><button class="btn ${getTheme() === "dark" ? "primary" : ""}" data-act="theme-set" data-t="dark">Dark</button><span class="t">Applies to Studio and every module on this device.</span></div>
+        <span class="m" style="margin-top:12px">Install</span>
+        <p class="t">iPad: open Studio in Safari, Share › Add to Home Screen. PC: the install icon at the right of Chrome's or Edge's address bar. Once installed, Studio and its modules open offline.</p>
+        <span class="m" style="margin-top:12px">About</span>
+        <p class="t">APPLS Studio ${esc(VERSION)}. Modules: Generative, Image. Coming: Sketchbook and Library (release 2); Board, Editions, Plot log and Publish to the website and Instagram (release 3).</p>
+      </div></section>`;
+}
+
+// ---------------------------------------------------------------- photos in the inbox list
+function fillBlobs() {
+  app.querySelectorAll<HTMLImageElement>("img[data-blob]").forEach((im) => {
+    const it = S.items.find((i) => i.id === im.dataset.blob); if (it?.blob) { const u = URL.createObjectURL(it.blob); im.src = u; im.onload = () => URL.revokeObjectURL(u); }
+  });
+}
+async function addPhotos(files: FileList | File[]) {
+  let n = 0; const fails: string[] = [];
+  for (const f of [...files]) {
+    try { const p = await preparePhoto(f); await inbox.put({ id: newId(), kind: "photo", created: Date.now(), blob: p.blob, w: p.w, h: p.h, device: device() }); n++; }
+    catch { fails.push(f.name); }
+  }
+  await refresh();
+  toast(fails.length ? `Could not read ${fails.join(", ")}. Export as JPEG and try again.` : `${n} photo${n === 1 ? "" : "s"} added to the Inbox.`);
+}
+
+// ---------------------------------------------------------------- sync
+async function syncNow() {
+  const c = getConfig();
+  if (!c) { go("settings"); return; }
+  if (!navigator.onLine) { toast("Offline. Sync when you are back online."); return; }
+  S.syncing = true; updateCounters();
+  try {
+    const r = await syncAll(c);
+    const ib = await syncInbox();
+    localStorage.setItem("appls.lastSync", String(Date.now()));
+    const parts = [r.sent && `${r.sent} sent`, r.received && `${r.received} updated`, r.added && `${r.added} new`, r.removed && `${r.removed} removed`, ib.sent && `${ib.sent} inbox sent`, ib.received && `${ib.received} inbox received`].filter(Boolean);
+    toast(parts.length ? "Synced: " + parts.join(", ") + "." : "Everything was already up to date.");
+    if (r.kept.length) toast(`Both devices changed ${r.kept.length} item(s); both versions were kept as variations.`, 8000);
+  } catch (e) {
+    toast("Sync failed: " + (e as Error).message + ". Nothing was lost; try again.", 9000);
+  } finally {
+    S.syncing = false; await refresh(); loadPending();
+  }
+}
+
+// ---------------------------------------------------------------- command palette
+interface Opt { group: string; label: string; hint: string; run: () => void }
+function options(): Opt[] {
+  const o: Opt[] = [
+    { group: "Go to", label: "Home", hint: "Studio", run: () => go("home") },
+    { group: "Go to", label: "Generative", hint: `${S.genCount} projects`, run: () => openGenerative() },
+    { group: "Go to", label: "Image", hint: `${S.imgCount} projects`, run: () => openImage() },
+    { group: "Go to", label: "Inbox", hint: `${S.items.length} items`, run: () => go("inbox") },
+    { group: "Go to", label: "Settings", hint: "Sync, theme, install", run: () => go("settings") },
+    { group: "Actions", label: "Sync now", hint: "Projects and Inbox", run: () => syncNow() },
+    { group: "Actions", label: "Capture a note or link", hint: "Inbox", run: () => { go("inbox"); setTimeout(() => (document.getElementById("ib-text") as HTMLTextAreaElement | null)?.focus(), 50); } },
+    { group: "Actions", label: "Add photos to Inbox", hint: "Inbox", run: () => { go("inbox"); setTimeout(() => (document.getElementById("ib-photo") as HTMLInputElement | null)?.click(), 50); } },
+    { group: "Actions", label: "New Generative project", hint: "Opens the project gallery", run: () => openGenerative() },
+    { group: "Actions", label: "New Image project", hint: "Opens the project gallery", run: () => openImage() },
+    { group: "Actions", label: getTheme() === "dark" ? "Switch to light" : "Switch to dark", hint: "Theme", run: () => toggleTheme() },
+  ];
+  S.works.forEach((w) => o.push({ group: "Projects", label: w.name, hint: `${w.module === "generative" ? "Generative" : "Image"} · ${ago(w.updated)}`, run: () => openWork(w) }));
+  S.items.filter((i) => i.kind !== "photo").forEach((i) => o.push({ group: "Inbox", label: (i.url || i.text || "").slice(0, 90), hint: ago(i.created), run: () => go("inbox") }));
+  return o;
+}
+function openPalette() {
+  if (document.querySelector(".palette-bg")) return;
+  const bg = document.createElement("div"); bg.className = "palette-bg";
+  bg.innerHTML = `<div class="palette" role="dialog" aria-modal="true" aria-label="Search and commands"><label>${icon.search}<input aria-label="Search" placeholder="Search projects, inbox, actions" autocomplete="off" role="combobox" aria-expanded="true" aria-controls="pal-list"><span class="m muted">Esc</span></label><ul id="pal-list" role="listbox"></ul></div>`;
+  document.body.appendChild(bg);
+  const input = bg.querySelector("input")!; const ul = bg.querySelector("ul")!;
+  const all = options(); let shown: Opt[] = []; let sel = 0;
+  const close = () => { bg.remove(); document.removeEventListener("keydown", keys, true); };
+  const draw = () => {
+    const q = input.value.toLowerCase().split(/\s+/).filter(Boolean);
+    shown = all.filter((o) => q.every((w) => (o.label + " " + o.hint + " " + o.group).toLowerCase().includes(w))).slice(0, 60);
+    sel = Math.min(sel, Math.max(0, shown.length - 1));
+    let g = ""; ul.innerHTML = shown.map((o, i) => { const h = o.group !== g ? `<li class="grp m muted" role="presentation">${esc(o.group)}</li>` : ""; g = o.group; return h + `<li class="opt" role="option" id="opt-${i}" data-i="${i}" aria-selected="${i === sel}"><span>${esc(o.label)}</span><span class="m muted">${esc(o.hint)}</span></li>`; }).join("") || `<li class="grp muted">Nothing matches.</li>`;
+    input.setAttribute("aria-activedescendant", `opt-${sel}`);
+    ul.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" });
+  };
+  const keys = (e: KeyboardEvent) => {
+    if (e.key === "Escape") { e.preventDefault(); close(); }
+    else if (e.key === "ArrowDown") { e.preventDefault(); sel = Math.min(sel + 1, shown.length - 1); draw(); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); sel = Math.max(sel - 1, 0); draw(); }
+    else if (e.key === "Enter") { e.preventDefault(); const o = shown[sel]; close(); o?.run(); }
+  };
+  document.addEventListener("keydown", keys, true);
+  input.addEventListener("input", () => { sel = 0; draw(); });
+  ul.addEventListener("click", (e) => { const li = (e.target as HTMLElement).closest<HTMLElement>("li.opt"); if (li) { const o = shown[+li.dataset.i!]; close(); o?.run(); } });
+  bg.addEventListener("click", (e) => { if (e.target === bg) close(); });
+  draw(); input.focus();
+}
+
+// ---------------------------------------------------------------- events
+function go(v: View) { S.view = v; history.replaceState(null, "", v === "home" ? "./" : "#" + v); render(); fillBlobs(); (document.getElementById("main") as HTMLElement | null)?.scrollTo(0, 0); }
+function toggleTheme() { setTheme(getTheme() === "dark" ? "light" : "dark"); render(); fillBlobs(); }
+async function refresh() { await loadData(); render(); fillBlobs(); }
+
+app.addEventListener("click", async (e) => {
+  const b = (e.target as HTMLElement).closest<HTMLElement>("[data-act]"); if (!b) return;
+  const act = b.dataset.act;
+  if (act === "go") go(b.dataset.v as View);
+  else if (act === "palette") openPalette();
+  else if (act === "theme") toggleTheme();
+  else if (act === "theme-set") { setTheme(b.dataset.t === "dark" ? "dark" : "light"); render(); }
+  else if (act === "sync") syncNow();
+  else if (act === "open-gen") openGenerative();
+  else if (act === "open-img") openImage();
+  else if (act === "open-work") { const w = S.works[+b.dataset.i!]; if (w) openWork(w); }
+  else if (act === "ib-delete") { if (confirm("Delete this item from the Inbox on all devices?")) { await inbox.remove(b.dataset.id!); await refresh(); loadPending(); } }
+  else if (act === "ib-copy") { const it = S.items.find((i) => i.id === b.dataset.id); try { await navigator.clipboard.writeText(it?.url || it?.text || ""); toast("Copied."); } catch { toast("Copy is not allowed here; select the text instead."); } }
+  else if (act === "ib-download") {
+    const it = S.items.find((i) => i.id === b.dataset.id); if (!it?.blob) return;
+    const file = new File([it.blob], `inbox-${new Date(it.created).toISOString().slice(0, 10)}-${it.id}.jpg`, { type: "image/jpeg" });
+    if (navigator.canShare?.({ files: [file] })) { try { await navigator.share({ files: [file] }); } catch { /* cancelled */ } }
+    else { const a = document.createElement("a"); a.href = URL.createObjectURL(file); a.download = file.name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000); }
+  }
+  else if (act === "sync-off") { if (confirm("Turn off sync on this device? Nothing is deleted, here or on GitHub.")) { setConfig(null); render(); loadPending(); } }
+});
+app.addEventListener("change", (e) => { const t = e.target as HTMLInputElement; if (t.matches("[data-photo]") && t.files?.length) { addPhotos(t.files); t.value = ""; } });
+app.addEventListener("submit", async (e) => {
+  e.preventDefault(); const f = e.target as HTMLFormElement;
+  if (f.dataset.form === "note") {
+    const text = String(new FormData(f).get("text") || "").trim(); if (!text) return;
+    const m = text.match(/^(https?:\/\/\S+)\s*([\s\S]*)$/);
+    await inbox.put(m ? { id: newId(), kind: "link", created: Date.now(), url: m[1], text: m[2].trim(), device: device() } : { id: newId(), kind: "note", created: Date.now(), text, device: device() });
+    await refresh(); loadPending(); toast("Added to the Inbox.");
+  }
+  if (f.dataset.form === "sync") {
+    const d = new FormData(f); const old = getConfig();
+    const c: SyncConfig = { repo: String(d.get("repo")).trim(), branch: String(d.get("branch")).trim() || "main", token: String(d.get("token")).trim() || old?.token || "" };
+    const out = f.querySelector("[data-test]")!;
+    if (!c.repo || !c.token) { out.textContent = "Repository and token are both needed."; return; }
+    out.textContent = "Testing…";
+    try { out.textContent = await testConfig(c); setConfig(c); loadPending(); toast("Sync is set up on this device."); render(); }
+    catch (err) { out.textContent = (err as Error).message; }
+  }
+});
+app.addEventListener("dragover", (e) => { const d = (e.target as HTMLElement).closest("[data-drop]"); if (d) { e.preventDefault(); d.classList.add("over"); } });
+app.addEventListener("dragleave", (e) => { (e.target as HTMLElement).closest("[data-drop]")?.classList.remove("over"); });
+app.addEventListener("drop", (e) => { const d = (e.target as HTMLElement).closest("[data-drop]"); if (d && e.dataTransfer?.files.length) { e.preventDefault(); d.classList.remove("over"); addPhotos(e.dataTransfer.files); } });
+document.addEventListener("keydown", (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); openPalette(); }
+  else if (e.key === "/" && !(e.target as HTMLElement).closest("input, textarea")) { e.preventDefault(); openPalette(); }
+});
+window.addEventListener("hashchange", () => { const v = location.hash.replace("#", "") as View; if (["home", "inbox", "settings"].includes(v) && v !== S.view) go(v); });
+window.addEventListener("focus", () => { if (S.view === "home") { refresh(); loadPending(); } });
+
+// ---------------------------------------------------------------- start
+(async () => {
+  if (!["home", "inbox", "settings"].includes(S.view)) S.view = "home";
+  render();
+  await refresh();
+  loadPending();
+  try { await navigator.storage?.persist?.(); } catch { /* fine */ }
+  if ("serviceWorker" in navigator && import.meta.env.PROD) {
+    // the shell's worker, plus each module's, so every part opens offline after this visit
+    navigator.serviceWorker.register("./sw.js").catch(() => {});
+    navigator.serviceWorker.register("./generative/sw.js", { scope: "./generative/" }).catch(() => {});
+    navigator.serviceWorker.register("./image/sw.js", { scope: "./image/" }).catch(() => {});
+  }
+})();
