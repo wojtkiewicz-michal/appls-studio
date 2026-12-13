@@ -10,7 +10,9 @@ import { tagOf as imgTag } from "../../apps/image/src/project";
 import { inbox, preparePhoto, device, newId, type InboxItem } from "./inbox";
 import { syncCollection, pending as pendingColl } from "./collections";
 import { sketches, newSketch, mountEditor, PAGES, pageLabel, sketchTitle, type Sketch } from "./sketch";
-import { library, viewLibrary, blank, type LibItem, type LibKind } from "./library";
+import { library, viewLibrary, blank, type LibItem, type LibKind, type LibTab, type Builtins } from "./library";
+import { builtinPalettes, builtinPens, builtinTools } from "./builtins";
+import { mountWheel, presetWheel } from "./wheel";
 
 declare const __BUILD__: string;
 const VERSION = "1.0 · " + __BUILD__;
@@ -24,7 +26,8 @@ const S = {
   view: (location.hash.replace("#", "") as View) || "home",
   works: [] as Work[], genCount: 0, imgCount: 0, csCount: null as number | null,
   items: [] as InboxItem[], sketches: [] as Sketch[], lib: [] as LibItem[],
-  libTab: (localStorage.getItem("studio.libTab") as LibKind) || "palette",
+  libTab: (localStorage.getItem("studio.libTab") as LibTab) || "palette",
+  built: { palettes: builtinPalettes(), pens: [], tools: builtinTools() } as Builtins,
   editing: null as string | null, unmount: null as null | (() => void),
   pending: null as number | null,
   syncing: false,
@@ -86,6 +89,7 @@ function openSketch(id: string) { location.hash = "#sketch/" + id; }
 async function loadData() {
   const [gen, img, items, sks, lib] = await Promise.all([genStore.list().catch(() => []), imgStore.list().catch(() => []), inbox.list().catch(() => []), sketches.list().catch(() => []), library.list().catch(() => [])]);
   S.genCount = gen.length; S.imgCount = img.length; S.items = items; S.sketches = sks; S.lib = lib; S.csCount = await contactSheetCount();
+  S.built.pens = await builtinPens().catch(() => []);
   S.works = [
     ...gen.map((p) => ({ module: "generative" as const, id: p.id, name: genName(p), updated: p.updated, thumb: p.thumb })),
     ...img.map((p) => ({ module: "image" as const, id: p.id, name: `${imgTag(p)} ${p.name}`, updated: p.updated, thumb: p.thumb })),
@@ -134,9 +138,11 @@ function render(): void {
         <div class="cell"><div class="m">Last</div><div>${clock(lastSync())}</div></div>
       </div></div>
     </aside>
-    <main class="main" id="main" aria-label="${viewName[S.view]}">${S.view === "inbox" ? viewInbox() : S.view === "settings" ? viewSettings() : S.view === "sketchbook" ? viewSketchbook() : S.view === "library" ? viewLibrary(S.lib, S.libTab) : viewHome()}</main>
+    <main class="main" id="main" aria-label="${viewName[S.view]}">${S.view === "inbox" ? viewInbox() : S.view === "settings" ? viewSettings() : S.view === "sketchbook" ? viewSketchbook() : S.view === "library" ? viewLibrary(S.lib, S.libTab, S.built) : viewHome()}</main>
   </div></div>`;
   updateCounters();
+  const wh = app.querySelector<HTMLElement>(".wheel-host");
+  if (wh) mountWheel(wh, { palettes: allPalettes(), toast, save: async (name, colors, rule) => { const t = Date.now(); await library.save({ id: newId(), created: t, updated: t, kind: "palette", name, colors, rule }); S.lib = await library.list(); loadPending(); } });
 }
 function updateCounters() {
   const n = S.pending;
@@ -190,11 +196,12 @@ function viewInbox() {
       ${list ? `<div class="inbox-list">${list}</div>` : `<p class="empty">The Inbox is empty. Anything captured here on the iPad appears on the PC after a sync, and the other way round.</p>`}</section>`;
 }
 function viewSketchbook() {
-  const cards = S.sketches.map((k, i) => `<button class="card" data-act="open-sketch" data-id="${esc(k.id)}" aria-label="Open ${esc(k.name)}">
+  const cards = S.sketches.map((k, i) => `<div class="card skc"><button class="open" data-act="open-sketch" data-id="${esc(k.id)}" aria-label="Open ${esc(k.name)}">
       <div class="img" style="background:#FFFFFF">${k.thumb ? `<img src="${esc(k.thumb)}" alt="">` : ""}</div>
-      <div class="cap"><span class="no">${pad(i + 1)}</span><div class="tx"><div>${esc(sketchTitle(k))}</div><div class="m muted" style="font-size:11px;margin-top:2px">${esc(pageLabel(k))} · ${ago(k.updated)}</div></div></div></button>`).join("");
+      <div class="cap"><span class="no">${pad(i + 1)}</span><div class="tx"><div>${esc(sketchTitle(k))}</div><div class="m muted" style="font-size:11px;margin-top:2px">${esc(pageLabel(k))} · ${ago(k.updated)}</div></div></div></button>
+      <button class="del" data-act="sk-del" data-id="${esc(k.id)}" aria-label="Delete ${esc(k.name)}" title="Delete">×</button></div>`).join("");
   return `<section class="pn work span12">${head("S.01", "New sketch", "Apple Pencil, mouse or finger")}
-      <div class="body"><div class="row">${PAGES.map((p) => `<button class="btn" data-act="sk-new" data-v="${p.id}">${p.label}</button>`).join("")}</div>
+      <div class="body"><div class="row">${PAGES.map((p, i) => `<button class="btn ${i === 0 ? "primary" : ""}" data-act="sk-new" data-v="${p.id}">${p.label}</button>`).join("")}</div>
       <p class="t">Strokes are saved in millimetres: export a plottable SVG (one layer per colour), a 300 dpi PNG, or send a sketch into a Generative project as an SVG asset.</p></div></section>
     <section class="pn work span12">${head("S.02", "Sketches", `${S.sketches.length}`)}
       ${cards ? `<div class="cards">${cards}</div>` : `<p class="empty">No sketches yet.</p>`}</section>`;
@@ -203,8 +210,7 @@ function renderEditor(): void {
   const sk = S.sketches.find((k) => k.id === S.editing);
   if (!sk) { S.editing = null; history.replaceState(null, "", "#sketchbook"); S.view = "sketchbook"; return render(); }
   if (S.unmount) return; // already open
-  const pal = S.lib.filter((i) => i.kind === "palette").flatMap((i) => i.colors || []);
-  S.unmount = mountEditor(app, sk, pal, toast, () => { history.replaceState(null, "", "#sketchbook"); S.editing = null; S.view = "sketchbook"; if (S.unmount) { S.unmount(); S.unmount = null; } refresh(); });
+  S.unmount = mountEditor(app, sk, allPalettes(), toast, () => { history.replaceState(null, "", "#sketchbook"); S.editing = null; S.view = "sketchbook"; if (S.unmount) { S.unmount(); S.unmount = null; } refresh(); });
 }
 function viewSettings() {
   const c = getConfig() || { repo: "wojtkiewicz-michal/appls-projects", branch: "main", token: "" };
@@ -227,6 +233,10 @@ function viewSettings() {
       </div></section>`;
 }
 
+/** Your palettes first, then the built-in ones. */
+function allPalettes() {
+  return [...S.lib.filter((i) => i.kind === "palette").map((i) => ({ name: i.name, colors: i.colors || [] })), ...S.built.palettes.map((p) => ({ name: `${p.name} (${p.source})`, colors: p.colors }))];
+}
 // ---------------------------------------------------------------- photos in the inbox list
 function fillBlobs() {
   app.querySelectorAll<HTMLImageElement>("img[data-libimg]").forEach((im) => {
@@ -277,7 +287,9 @@ function options(): Opt[] {
     { group: "Go to", label: "Contact Sheet", hint: S.csCount === null ? "Photo library (PC)" : `${S.csCount} photos`, run: () => openContactSheet() },
     { group: "Go to", label: "Sketchbook", hint: `${S.sketches.length} sketches`, run: () => go("sketchbook") },
     { group: "Go to", label: "Library", hint: `${S.lib.length} items`, run: () => go("library") },
+    { group: "Actions", label: "New sketch, infinite sheet", hint: "Sketchbook", run: () => createSketch("inf") },
     { group: "Actions", label: "New sketch, A4 portrait", hint: "Sketchbook", run: () => createSketch("a4p") },
+    { group: "Actions", label: "Colour wheel", hint: "Library", run: () => { S.libTab = "wheel"; localStorage.setItem("studio.libTab", "wheel"); go("library"); } },
     { group: "Actions", label: "New sketch, A4 landscape", hint: "Sketchbook", run: () => createSketch("a4l") },
     { group: "Actions", label: "New palette", hint: "Library", run: () => { S.libTab = "palette"; addLib("palette"); } },
     { group: "Go to", label: "Inbox", hint: `${S.items.length} items`, run: () => go("inbox") },
@@ -352,7 +364,22 @@ app.addEventListener("click", async (e) => {
   else if (act === "open-work") { const w = S.works[+b.dataset.i!]; if (w) openWork(w); }
   else if (act === "open-sketch") openSketch(b.dataset.id!);
   else if (act === "sk-new") createSketch(b.dataset.v!);
-  else if (act === "lib-tab") { S.libTab = b.dataset.v as LibKind; localStorage.setItem("studio.libTab", S.libTab); render(); fillBlobs(); }
+  else if (act === "sk-del") { const k = S.sketches.find((x) => x.id === b.dataset.id); if (k && confirm(`Delete “${k.name}” on all devices?`)) { await sketches.remove(k.id); await refresh(); loadPending(); toast(`“${k.name}” deleted.`); } }
+  else if (act === "lib-bcopy" || act === "lib-bdup") {
+    const p = S.built.palettes.find((x) => x.id === b.dataset.id); if (!p) return;
+    if (act === "lib-bcopy") { const text = `[${p.colors.map((c) => `'${c}'`).join(", ")}]`; navigator.clipboard?.writeText(text).then(() => toast("Copied: " + text), () => toast(text)); }
+    else { const t = Date.now(); await library.save({ id: newId(), created: t, updated: t, kind: "palette", name: `${p.name} (copy)`, colors: [...p.colors] }); S.lib = await library.list(); render(); loadPending(); toast(`“${p.name}” copied to your palettes.`); }
+  }
+  else if (act === "lib-towheel") {
+    const own = S.lib.find((i) => i.id === b.dataset.id); const bp = S.built.palettes.find((x) => x.id === b.dataset.id);
+    const name = own?.name ?? bp?.name ?? "Palette"; const cols = own?.colors ?? bp?.colors ?? [];
+    presetWheel(name, cols); S.libTab = "wheel"; localStorage.setItem("studio.libTab", "wheel"); render();
+  }
+  else if (act === "lib-bpen") {
+    const p = S.built.pens.find((x) => x.id === b.dataset.id); if (!p) return;
+    const t = Date.now(); await library.save({ id: newId(), created: t, updated: t, kind: "pen", name: p.name, color: p.color, width: p.width, brand: "", stock: "ok" }); S.lib = await library.list(); render(); loadPending(); toast(`${p.name} added to your pens.`);
+  }
+  else if (act === "lib-tab") { S.libTab = b.dataset.v as LibTab; localStorage.setItem("studio.libTab", S.libTab); render(); fillBlobs(); }
   else if (act === "lib-new") addLib(b.dataset.v as LibKind);
   else if (act === "lib-del") { const it = S.lib.find((i) => i.id === b.dataset.id); if (it && confirm(`Delete “${it.name || it.kind}” from the Library on all devices?`)) { await library.remove(it.id); await refresh(); loadPending(); } }
   else if (act === "lib-col-add" || act === "lib-col-del") {

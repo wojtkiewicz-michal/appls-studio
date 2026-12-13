@@ -12,12 +12,23 @@ export interface Sketch extends Rec { name: string; w: number; h: number; stroke
 export const sketches = table<Sketch>("sketches");
 
 export const PAGES = [
+  { id: "inf", label: "Infinite sheet", w: 0, h: 0 },
   { id: "a4p", label: "A4 portrait", w: 210, h: 297 },
   { id: "a4l", label: "A4 landscape", w: 297, h: 210 },
   { id: "sq", label: "Square", w: 250, h: 250 },
   { id: "a3l", label: "A3 landscape", w: 420, h: 297 },
 ];
 export const pageLabel = (s: Sketch) => PAGES.find((p) => p.w === s.w && p.h === s.h)?.label ?? `${s.w} × ${s.h} mm`;
+export const isInfinite = (s: Sketch) => !s.w || !s.h;
+interface Box { x: number; y: number; w: number; h: number }
+/** The area to export or preview: the page, or on an infinite sheet everything drawn plus a 10 mm margin. */
+export function region(sk: Sketch, strokes = sk.strokes): Box {
+  if (!isInfinite(sk)) return { x: 0, y: 0, w: sk.w, h: sk.h };
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const st of strokes) { const r = st.size * OPTS[st.tool].mul; for (let i = 0; i < st.pts.length; i += 3) { x0 = Math.min(x0, st.pts[i] - r); x1 = Math.max(x1, st.pts[i] + r); y0 = Math.min(y0, st.pts[i + 1] - r); y1 = Math.max(y1, st.pts[i + 1] + r); } }
+  if (!isFinite(x0)) return { x: -105, y: -74, w: 210, h: 148 };
+  const m = 10; return { x: Math.floor(x0 - m), y: Math.floor(y0 - m), w: Math.ceil(x1 - x0 + 2 * m), h: Math.ceil(y1 - y0 + 2 * m) };
+}
 const yymmdd = (t: number) => { const d = new Date(t); return `${String(d.getFullYear()).slice(2)}${String(d.getMonth() + 1).padStart(2, "0")}${String(d.getDate()).padStart(2, "0")}`; };
 export const sketchTitle = (s: Sketch) => `${yymmdd(s.created)} ${s.name}`;
 
@@ -48,22 +59,22 @@ function paint(ctx: CanvasRenderingContext2D, s: Stroke) {
   for (let i = 1; i < ol.length; i++) { const a = ol[i - 1], b = ol[i]; ctx.quadraticCurveTo(a[0], a[1], (a[0] + b[0]) / 2, (a[1] + b[1]) / 2); }
   ctx.closePath(); ctx.fill(); ctx.globalAlpha = 1;
 }
-/** Draw the page and strokes with a given mm → px transform. */
-function drawPage(ctx: CanvasRenderingContext2D, sk: Sketch, k: number, ox: number, oy: number, strokes = sk.strokes) {
+/** Draw the page (or region) and strokes with a given mm → px transform. */
+function drawPage(ctx: CanvasRenderingContext2D, sk: Sketch, k: number, ox: number, oy: number, strokes = sk.strokes, R: Box | null = region(sk, strokes)) {
   ctx.save(); ctx.setTransform(k, 0, 0, k, ox, oy);
-  ctx.fillStyle = "#FFFFFF"; ctx.fillRect(0, 0, sk.w, sk.h);
-  ctx.beginPath(); ctx.rect(0, 0, sk.w, sk.h); ctx.clip();
+  if (R) { ctx.fillStyle = "#FFFFFF"; ctx.fillRect(R.x, R.y, R.w, R.h); ctx.beginPath(); ctx.rect(R.x, R.y, R.w, R.h); ctx.clip(); }
   for (const s of strokes) paint(ctx, s);
   ctx.restore();
 }
 function thumb(sk: Sketch): string {
-  const s = 320 / Math.max(sk.w, sk.h); const cv = document.createElement("canvas");
-  cv.width = Math.round(sk.w * s); cv.height = Math.round(sk.h * s);
-  drawPage(cv.getContext("2d")!, sk, s, 0, 0); return cv.toDataURL("image/png");
+  const R = region(sk); const s = 320 / Math.max(R.w, R.h); const cv = document.createElement("canvas");
+  cv.width = Math.max(1, Math.round(R.w * s)); cv.height = Math.max(1, Math.round(R.h * s));
+  drawPage(cv.getContext("2d")!, sk, s, -R.x * s, -R.y * s); return cv.toDataURL("image/png");
 }
 
 // ---------------------------------------------------------------- export
 export function toSvg(sk: Sketch): string {
+  const R = region(sk);
   const byColour = new Map<string, Stroke[]>();
   for (const s of sk.strokes) { if (!byColour.has(s.color)) byColour.set(s.color, []); byColour.get(s.color)!.push(s); }
   let n = 0;
@@ -78,16 +89,17 @@ export function toSvg(sk: Sketch): string {
     return `  <g inkscape:groupmode="layer" inkscape:label="${n} - ${col}" stroke="${col}">\n    ${paths}\n  </g>`;
   }).join("\n");
   return `<?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" width="${sk.w}mm" height="${sk.h}mm" viewBox="0 0 ${sk.w} ${sk.h}" fill="none" stroke-linecap="round" stroke-linejoin="round">
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" width="${R.w}mm" height="${R.h}mm" viewBox="${R.x} ${R.y} ${R.w} ${R.h}" fill="none" stroke-linecap="round" stroke-linejoin="round">
   <title>${sketchTitle(sk).replace(/[<&]/g, "")}</title>
 ${layers}
 </svg>
 `;
 }
 export async function toPng(sk: Sketch): Promise<Blob> {
-  const k = Math.min(300 / 25.4, Math.sqrt(16e6 / (sk.w * sk.h))); // 300 dpi, capped for iPad canvas limits
-  const cv = document.createElement("canvas"); cv.width = Math.round(sk.w * k); cv.height = Math.round(sk.h * k);
-  drawPage(cv.getContext("2d")!, sk, k, 0, 0);
+  const R = region(sk);
+  const k = Math.min(300 / 25.4, Math.sqrt(16e6 / (R.w * R.h))); // 300 dpi, capped for iPad canvas limits
+  const cv = document.createElement("canvas"); cv.width = Math.round(R.w * k); cv.height = Math.round(R.h * k);
+  drawPage(cv.getContext("2d")!, sk, k, -R.x * k, -R.y * k);
   return new Promise((res, rej) => cv.toBlob((b) => (b ? res(b) : rej(new Error("PNG"))), "image/png"));
 }
 const fileSafe = (s: string) => s.replace(/[^A-Za-z0-9 ._-]+/g, "").trim() || "sketch";
@@ -103,8 +115,12 @@ export async function saveFile(blob: Blob, name: string) {
 const BASE_COLOURS = ["#1C1C1B", "#66635C", "#2B3F73", "#C8462B", "#2F6B3B"];
 const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 
-export function mountEditor(root: HTMLElement, sk: Sketch, extraColours: string[], toast: (m: string) => void, onExit: () => void): () => void {
-  const colours = [...new Set([...BASE_COLOURS, ...extraColours.map((c) => c.toUpperCase())])].slice(0, 14);
+export function mountEditor(root: HTMLElement, sk: Sketch, palettes: { name: string; colors: string[] }[], toast: (m: string) => void, onExit: () => void): () => void {
+  const inf = isInfinite(sk);
+  let palName = localStorage.getItem("studio.sk.palette") || "";
+  const palOf = () => palettes.find((p) => p.name === palName);
+  const colourList = () => [...new Set((palOf()?.colors ?? BASE_COLOURS).map((c) => c.toUpperCase()))].slice(0, 12);
+  const swatches = () => colourList().map((c) => `<button data-sk="col" data-v="${c}" style="background:${c}" aria-label="Colour ${c}" aria-pressed="${st.color.toUpperCase() === c}"></button>`).join("") + `<input type="color" value="${st.color}" data-sk="custom" aria-label="Other colour">`;
   const st = { tool: (localStorage.getItem("studio.sk.tool") as Tool) || "pen", color: localStorage.getItem("studio.sk.color") || "#1C1C1B", size: Number(localStorage.getItem("studio.sk.size") || 0.8) };
   root.innerHTML = `<div class="sk">
     <header class="sk-top">
@@ -112,7 +128,8 @@ export function mountEditor(root: HTMLElement, sk: Sketch, extraColours: string[
       <input class="sk-name" aria-label="Sketch name" value="${esc(sk.name)}">
       <div class="sk-seg" role="group" aria-label="Tool">${(["pen", "pencil", "marker", "eraser"] as Tool[]).map((t) => `<button data-sk="tool" data-v="${t}" aria-pressed="${st.tool === t}">${t[0].toUpperCase() + t.slice(1)}</button>`).join("")}</div>
       <label class="sk-size m">Size <input type="range" min="0.2" max="4" step="0.1" value="${st.size}" data-sk="size" aria-label="Line size in millimetres"><span data-size>${st.size.toFixed(1)} mm</span></label>
-      <div class="sk-cols" role="group" aria-label="Colour">${colours.map((c) => `<button data-sk="col" data-v="${c}" style="background:${c}" aria-label="Colour ${c}" aria-pressed="${st.color.toUpperCase() === c}"></button>`).join("")}<input type="color" value="${st.color}" data-sk="custom" aria-label="Other colour"></div>
+      <select class="sk-pal" data-sk="pal" aria-label="Palette"><option value="">Base colours</option>${palettes.map((p) => `<option ${p.name === palName ? "selected" : ""}>${esc(p.name)}</option>`).join("")}</select>
+      <div class="sk-cols" role="group" aria-label="Colour">${swatches()}</div>
       <span class="sk-gap"></span>
       <button class="btn quiet" data-sk="undo" aria-label="Undo">↶</button><button class="btn quiet" data-sk="redo" aria-label="Redo">↷</button>
       <button class="btn" data-sk="svg">SVG</button><button class="btn" data-sk="png">PNG</button>
@@ -120,7 +137,7 @@ export function mountEditor(root: HTMLElement, sk: Sketch, extraColours: string[
       <button class="btn quiet danger" data-sk="delete">Delete</button>
     </header>
     <div class="sk-stage"><canvas class="sk-base"></canvas><canvas class="sk-live"></canvas></div>
-    <footer class="sk-status m"><span data-st></span><span>${esc(pageLabel(sk))} · Pencil draws, fingers move and zoom · Ctrl+Z undo</span></footer>
+    <footer class="sk-status m"><span data-st></span><span>${esc(pageLabel(sk))}${inf ? " · draw anywhere, the sheet has no edges" : ""} · Pencil draws, fingers move and zoom · Ctrl+Z undo</span></footer>
   </div>`;
   const stage = root.querySelector<HTMLElement>(".sk-stage")!;
   const base = root.querySelector<HTMLCanvasElement>(".sk-base")!, live = root.querySelector<HTMLCanvasElement>(".sk-live")!;
@@ -130,15 +147,36 @@ export function mountEditor(root: HTMLElement, sk: Sketch, extraColours: string[
   let strokes = sk.strokes.slice(); const undo: Stroke[][] = []; const redo: Stroke[][] = [];
   let penSeen = false;
 
-  const fit = () => { k = Math.min((W - 64) / sk.w, (H - 64) / sk.h); ox = (W - sk.w * k) / 2; oy = (H - sk.h * k) / 2; };
+  const KMIN = inf ? 0.05 : 0.3;
+  const fit = () => {
+    if (inf && !strokes.length) { k = 96 / 25.4; ox = W / 2; oy = H / 2; return; } // real size, origin in the middle
+    const R = inf ? region(sk, strokes) : { x: 0, y: 0, w: sk.w, h: sk.h };
+    k = Math.min((W - 64) / R.w, (H - 64) / R.h, inf ? 12 : 40); ox = (W - R.w * k) / 2 - R.x * k; oy = (H - R.h * k) / 2 - R.y * k;
+  };
+  const css = getComputedStyle(document.documentElement);
+  const gridLines = (ctx: CanvasRenderingContext2D) => {
+    // millimetre-paper grid on the endless sheet: 10 mm lines, 50 mm heavier, both fading out when zoomed far out
+    ctx.save(); ctx.scale(dpr, dpr); ctx.fillStyle = "#FFFFFF"; ctx.fillRect(0, 0, W, H);
+    for (const [step, col] of [[10, "#EFEEEA"], [50, "#DAD8D2"]] as [number, string][]) {
+      const px = step * k; if (px < 6) continue;
+      ctx.strokeStyle = col; ctx.lineWidth = 1; ctx.beginPath();
+      for (let x = ((ox % px) + px) % px; x < W; x += px) { ctx.moveTo(Math.round(x) + 0.5, 0); ctx.lineTo(Math.round(x) + 0.5, H); }
+      for (let y = ((oy % px) + px) % px; y < H; y += px) { ctx.moveTo(0, Math.round(y) + 0.5); ctx.lineTo(W, Math.round(y) + 0.5); }
+      ctx.stroke();
+    }
+    ctx.restore(); void css;
+  };
   const size = () => {
     dpr = Math.min(window.devicePixelRatio || 1, 2); W = stage.clientWidth; H = stage.clientHeight;
     for (const c of [base, live]) { c.width = Math.round(W * dpr); c.height = Math.round(H * dpr); c.style.width = W + "px"; c.style.height = H + "px"; }
   };
   const render = () => {
     bctx.setTransform(1, 0, 0, 1, 0, 0); bctx.clearRect(0, 0, base.width, base.height);
-    bctx.save(); bctx.scale(dpr, dpr); bctx.shadowColor = "rgba(0,0,0,.12)"; bctx.shadowBlur = 12; bctx.fillStyle = "#FFFFFF"; bctx.fillRect(ox, oy, sk.w * k, sk.h * k); bctx.restore();
-    drawPage(bctx, { ...sk, strokes }, k * dpr, ox * dpr, oy * dpr, strokes);
+    if (inf) { gridLines(bctx); drawPage(bctx, sk, k * dpr, ox * dpr, oy * dpr, strokes, null); }
+    else {
+      bctx.save(); bctx.scale(dpr, dpr); bctx.shadowColor = "rgba(0,0,0,.12)"; bctx.shadowBlur = 12; bctx.fillStyle = "#FFFFFF"; bctx.fillRect(ox, oy, sk.w * k, sk.h * k); bctx.restore();
+      drawPage(bctx, sk, k * dpr, ox * dpr, oy * dpr, strokes);
+    }
     status.textContent = `${strokes.length} strokes · ${Math.round(k * 25.4 / 96 * 100)}%`;
   };
   let saveT = 0;
@@ -171,7 +209,7 @@ export function mountEditor(root: HTMLElement, sk: Sketch, extraColours: string[
       drawing.s.pts.push(+mx.toFixed(2), +my.toFixed(2), ev.pointerType === "pen" ? +(ev.pressure || 0.5).toFixed(3) : 0.5);
     }
     lctx.setTransform(1, 0, 0, 1, 0, 0); lctx.clearRect(0, 0, live.width, live.height);
-    lctx.save(); lctx.setTransform(k * dpr, 0, 0, k * dpr, ox * dpr, oy * dpr); lctx.beginPath(); lctx.rect(0, 0, sk.w, sk.h); lctx.clip(); paint(lctx, drawing.s); lctx.restore();
+    lctx.save(); lctx.setTransform(k * dpr, 0, 0, k * dpr, ox * dpr, oy * dpr); if (!inf) { lctx.beginPath(); lctx.rect(0, 0, sk.w, sk.h); lctx.clip(); } paint(lctx, drawing.s); lctx.restore();
   };
   stage.addEventListener("pointerdown", (e) => {
     const [x, y] = local(e); ptrs.set(e.pointerId, { x, y, type: e.pointerType });
@@ -193,7 +231,7 @@ export function mountEditor(root: HTMLElement, sk: Sketch, extraColours: string[
     const [x, y] = local(e); p.x = x; p.y = y;
     if (gesture && ptrs.size >= 2) {
       const [a, b] = [...ptrs.values()]; const d = Math.hypot(a.x - b.x, a.y - b.y); const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
-      const nk = Math.min(40, Math.max(0.3, gesture.k * (d / Math.max(1, gesture.d))));
+      const nk = Math.min(40, Math.max(KMIN, gesture.k * (d / Math.max(1, gesture.d))));
       ox = mx - (gesture.mx - gesture.ox) * (nk / gesture.k); oy = my - (gesture.my - gesture.oy) * (nk / gesture.k); k = nk; render(); return;
     }
     if (panning && panning.id === e.pointerId) { ox = panning.ox + (x - panning.x); oy = panning.oy + (y - panning.y); render(); return; }
@@ -214,7 +252,7 @@ export function mountEditor(root: HTMLElement, sk: Sketch, extraColours: string[
   stage.addEventListener("contextmenu", (e) => e.preventDefault());
   stage.addEventListener("wheel", (e) => {
     e.preventDefault(); const [x, y] = [e.offsetX, e.offsetY];
-    if (e.ctrlKey || e.metaKey) { const nk = Math.min(40, Math.max(0.3, k * Math.exp(-e.deltaY * 0.01))); ox = x - (x - ox) * (nk / k); oy = y - (y - oy) * (nk / k); k = nk; }
+    if (e.ctrlKey || e.metaKey) { const nk = Math.min(40, Math.max(KMIN, k * Math.exp(-e.deltaY * 0.01))); ox = x - (x - ox) * (nk / k); oy = y - (y - oy) * (nk / k); k = nk; }
     else { ox -= e.deltaX; oy -= e.deltaY; }
     render();
   }, { passive: false });
@@ -245,6 +283,12 @@ export function mountEditor(root: HTMLElement, sk: Sketch, extraColours: string[
     const t = e.target as HTMLInputElement;
     if (t.dataset.sk === "size") setSize(+t.value);
     if (t.dataset.sk === "custom") setColour(t.value);
+  });
+  root.addEventListener("change", (e) => {
+    const t = e.target as HTMLSelectElement; if (t.dataset.sk !== "pal") return;
+    palName = t.value; localStorage.setItem("studio.sk.palette", palName);
+    root.querySelector(".sk-cols")!.innerHTML = swatches();
+    const first = palOf()?.colors[0]; if (first) setColour(first.toUpperCase()); else setColour(st.color);
   });
   root.addEventListener("click", async (e) => {
     const b = (e.target as HTMLElement).closest<HTMLElement>("[data-sk]"); if (!b) return;
