@@ -5,13 +5,15 @@
 // app on the device (the share sheet), for anything else.
 import { table, newId, type Rec } from "./db";
 import { preparePhoto } from "./inbox";
-import { gallery, fullFile, uploadPending } from "./gallery-store";
+import { gallery, fullFile, uploadPending, addToGallery, type Artwork } from "./gallery-store";
+import * as IG from "./igkit";
 import { esc, blobUrl, saver, pickFile, fmtDate, guarded, type ModCtx } from "./modkit";
 
 export interface Post extends Rec {
   title: string; caption: string; media: string[]; fit: "pad" | "crop";
   web: boolean; series: string; newSeries: string; ig: string[];
   history: { at: number; target: string; ok: boolean; url?: string; note?: string }[]; kind?: "feed" | "reel";
+  tpl?: IG.CarouselId; rtpl?: IG.ReelId; ratio?: IG.Ratio; paper?: IG.Paper; seed?: number; hook?: string;
 }
 export interface Media extends Rec { post: string; name: string; w: number; h: number; art?: string; video?: { key: string; uploaded: boolean; size: number } }
 export const posts = table<Post>("posts");
@@ -90,27 +92,6 @@ async function toWebsite(p: Post, pics: Media[], log: (m: string) => void): Prom
   throw new Error("The website changed while publishing; try again.");
 }
 
-/** Instagram takes JPEG between 4:5 and 1.91:1; a carousel uses the first picture's shape for all. */
-/** Instagram keeps pictures at most 1440 px wide, ratio 4:5 to 1.91:1, as JPEG. Made from the full-resolution file:
- *  stepwise halving before the last resize keeps fine plotter lines from breaking up (moiré), SVG is drawn at size. */
-async function igJpeg(src: Blob, isSvg: boolean, r: number, fit: Post["fit"]): Promise<string> {
-  const url = URL.createObjectURL(src); const im = new Image(); im.src = url; await im.decode(); URL.revokeObjectURL(url);
-  const W = 1440, H = Math.round(1440 / r);
-  const iw = im.naturalWidth || 1440, ih = im.naturalHeight || 1440;
-  const k = fit === "crop" ? Math.max(W / iw, H / ih) : Math.min(W / iw, H / ih);
-  const dw = iw * k, dh = ih * k;
-  let source: CanvasImageSource = im, sw = iw, sh = ih;
-  if (!isSvg) while (sw / 2 >= dw * 1.5) { // halve until close to the target, then one high-quality resize
-    const c = document.createElement("canvas"); c.width = Math.round(sw / 2); c.height = Math.round(sh / 2);
-    const cx = c.getContext("2d")!; cx.imageSmoothingQuality = "high"; cx.drawImage(source, 0, 0, c.width, c.height);
-    source = c; sw = c.width; sh = c.height;
-  }
-  const cv = document.createElement("canvas"); cv.width = W; cv.height = H; const x = cv.getContext("2d")!;
-  x.fillStyle = "#FFFFFF"; x.fillRect(0, 0, W, H); x.imageSmoothingQuality = "high";
-  x.drawImage(source, (W - dw) / 2, (H - dh) / 2, dw, dh);
-  for (const q of [0.95, 0.92, 0.88]) { const b = await new Promise<Blob>((res) => cv.toBlob((bb) => res(bb!), "image/jpeg", q)); if (b.size < 8e6) return b64(b); }
-  throw new Error("The picture is too detailed for Instagram's 8 MB limit.");
-}
 /** Instagram takes H.264 video with AAC sound in MP4; VP9 or Opus (made by some browsers) is refused. */
 async function checkVideo(b: Blob) {
   const head = new TextDecoder("latin1").decode(new Uint8Array(await b.slice(0, Math.min(b.size, 4e6)).arrayBuffer()));
@@ -127,39 +108,86 @@ async function checkPublicLink() {
   try { const r = await fetch(`${ping.pub}/pub/${"0".repeat(32)}.jpg`, { mode: "cors", credentials: "omit", redirect: "manual", cache: "no-store" }); ok = r.status === 404 && r.headers.get("x-boards-pub") === "1"; } catch { ok = false; }
   if (!ok) throw new Error(`Instagram cannot fetch from ${ping.pub}: it is not set up yet or still behind the Cloudflare login. Set up the “boards-pub” Worker (see the steps in Studio's build notes).`);
 }
-async function forInstagram(pics: Media[], fit: Post["fit"]): Promise<({ image: string } | { video: string })[]> {
-  const clampR = (r: number) => Math.min(1.91, Math.max(0.8, r));
-  const R = clampR(pics[0].w / pics[0].h);
-  const out: ({ image: string } | { video: string })[] = [];
-  await checkPublicLink();
-  if (pics.some((m) => m.video && !m.video.uploaded)) { await uploadPending(); for (const m of pics) if (m.video && m.art) { const a = await gallery.get(m.art); if (a) m.video.uploaded = a.file.uploaded; } }
-  for (const m of pics) {
-    const a = m.art ? await gallery.get(m.art) : undefined;
-    const full = a ? await fullFile(a) : m.blob!;
-    if (!full) throw new Error(`The full-size file of “${a?.title}” is not on this device or in storage yet. Sync on the device that made it.`);
-    if (m.video) { if (!m.video.uploaded) throw new Error("The video is not in storage yet (it uploads from the device that made it when you Sync)."); await checkVideo(full); out.push({ video: m.video.key }); continue; }
-    const r = pics.length > 1 ? R : clampR(m.w / m.h);
-    out.push({ image: await igJpeg(full, a?.kind === "svg" || full.type === "image/svg+xml", r, fit) });
+// Instagram settings with their defaults.
+const igSet = (p: Post) => ({ kind: p.kind || "feed", tpl: p.tpl || (p.fit === "crop" ? "bleed" : "plate") as IG.CarouselId, rtpl: p.rtpl || "pan" as IG.ReelId, ratio: p.ratio || "4:5" as IG.Ratio, paper: p.paper || "white" as IG.Paper });
+function factsOf(p: Post, arts: (Artwork | undefined)[], slides: number): IG.Facts {
+  const a = arts.find(Boolean), e = a?.edition;
+  const v = arts.map((x) => +((x?.title || "").match(/\bv(\d{2,4})\b/i)?.[1] || 0)).reduce((m, n) => Math.max(m, n), 0);
+  return { title: p.title || a?.title || "Untitled", project: a?.project || "", year: (a?.date || new Date().toISOString()).slice(0, 4), source: a?.source || "upload", medium: e?.medium || (a?.source === "generative" && a.kind === "svg" ? "Pen plot" : ""), paper: e?.paper || "", sheet: e?.sheet || "", edition: e?.size || 0, ap: e?.ap || 0, tags: (a?.tags || "").split(/[,;]+/).map((t) => t.trim()).filter(Boolean), version: v, count: arts.length, slides };
+}
+const infoOf = (f: IG.Facts): IG.Info => ({ title: f.title, line: [f.year, f.medium].filter(Boolean).join(", ") });
+async function srcsOf(pics: Media[], arts: (Artwork | undefined)[], full: boolean): Promise<IG.Src[]> {
+  const out: IG.Src[] = [];
+  for (const [i, m] of pics.entries()) {
+    const a = arts[i], title = a?.title || m.name.replace(/\.[^.]+$/, "");
+    if (m.video) { out.push(await IG.loadSrc(m.blob!, { title, video: true })); continue; }
+    const blob = full && a ? await fullFile(a) : m.blob!;
+    if (!blob) throw new Error(`The full-size file of “${title}” is not on this device or in storage yet. Sync on the device that made it.`);
+    out.push(await IG.loadSrc(blob, { title, svg: a?.kind === "svg" || blob.type === "image/svg+xml" }));
   }
   return out;
 }
-async function toInstagram(p: Post, pics: Media[], account: { id: string; username: string }, log: (m: string) => void): Promise<string> {
+async function jpegOf(cv: HTMLCanvasElement) {
+  for (const q of [0.95, 0.92, 0.88]) { const b = await new Promise<Blob>((res) => cv.toBlob((bb) => res(bb!), "image/jpeg", q)); if (b.size < 8e6) return b64(b); }
+  throw new Error("A slide is too detailed for Instagram's 8 MB limit.");
+}
+/** What goes to Instagram: the slides drawn at 1440 px wide, or a reel recorded to MP4 and stored in the Gallery. */
+async function igItems(p: Post, pics: Media[], arts: (Artwork | undefined)[], log: (m: string) => void): Promise<{ items: ({ image: string } | { video: string })[]; kind: "feed" | "reel" }> {
+  const S = igSet(p);
+  await checkPublicLink();
+  const needVideo = async (i: number) => {
+    const m = pics[i];
+    if (m.video && !m.video.uploaded) { await uploadPending(); const a = m.art ? await gallery.get(m.art) : undefined; if (a) m.video.uploaded = a.file.uploaded; }
+    if (!m.video?.uploaded) throw new Error("The video is not in storage yet (it uploads from the device that made it when you Sync).");
+    const a = m.art ? await gallery.get(m.art) : undefined; const f = a ? await fullFile(a) : null; if (f) await checkVideo(f);
+    return { video: m.video.key };
+  };
+  if (S.kind === "reel" && S.rtpl === "asis") {
+    if (pics.length !== 1 || !pics[0].video) throw new Error("“As exported” posts one video. Pick a single video, or another reel template for pictures.");
+    return { items: [await needVideo(0)], kind: "reel" };
+  }
+  log("Preparing the full-size pictures…");
+  const srcs = await srcsOf(pics, arts, true); await IG.fontsReady();
+  const f = factsOf(p, arts, 0), info = infoOf(f);
+  if (S.kind === "reel") {
+    if (!srcs.some((s) => !s.video)) throw new Error("This reel template is made from pictures. For a video, use “As exported”.");
+    const blob = await IG.recordReel(IG.reel(S.rtpl, srcs, S.paper, info), log);
+    const first = arts.find(Boolean);
+    const art = await addToGallery({ blob, name: `${(f.title || "studio").replace(/[^\w -]+/g, "").trim() || "studio"} reel.mp4`, project: first?.project || "Unsorted", projectId: first?.projectId, title: `${f.title} reel`, source: "upload", type: "video/mp4" });
+    log("Reel saved to the Gallery. Uploading it…"); await uploadPending();
+    const fresh = await gallery.get(art.id);
+    if (!fresh?.file.uploaded) throw new Error("The reel is saved in the Gallery but could not reach storage. Check Settings › Board, then post it with “As exported”.");
+    pics.push({ id: "a:" + art.id, created: art.created, updated: art.updated, post: p.id, name: art.file.name, w: 1080, h: 1920, art: art.id });
+    return { items: [{ video: fresh.file.key }], kind: "reel" };
+  }
+  const R = IG.RATIOS[S.ratio], W = 1440, H = Math.round(W / R);
+  const slides = IG.carousel(S.tpl, srcs, S.paper, info, R).slice(0, 10), items: ({ image: string } | { video: string })[] = [];
+  for (const [i, sl] of slides.entries()) {
+    log(`Drawing slide ${i + 1} of ${slides.length}…`);
+    if ("video" in sl) { items.push(await needVideo(sl.video)); continue; }
+    const cv = document.createElement("canvas"); cv.width = W; cv.height = H; sl.draw(cv.getContext("2d")!, W, H);
+    items.push({ image: await jpegOf(cv) });
+  }
+  return { items, kind: "feed" };
+}
+async function toInstagram(p: Post, pics: Media[], arts: (Artwork | undefined)[], account: { id: string; username: string }, log: (m: string) => void, made?: { items: ({ image: string } | { video: string })[]; kind: "feed" | "reel" }): Promise<{ url: string; made: { items: ({ image: string } | { video: string })[]; kind: "feed" | "reel" } }> {
   log(`@${account.username}: preparing…`);
-  const items = await forInstagram(pics.slice(0, 10), p.fit);
-  const prep = await worker<{ container: string; keys: string[] }>("ig/prepare", { method: "POST", body: { account: account.id, caption: p.caption, items, kind: p.kind === "reel" && pics.length === 1 && pics[0].video ? "reel" : "feed" } });
+  const m = made || await igItems(p, pics, arts, log);
+  const prep = await worker<{ container: string; keys: string[] }>("ig/prepare", { method: "POST", body: { account: account.id, caption: p.caption, items: m.items, kind: m.kind } });
   for (let i = 0; i < 100; i++) {
     const st = await worker<{ status: string; detail: string }>(`ig/status?account=${encodeURIComponent(account.id)}&container=${encodeURIComponent(prep.container)}`);
     if (st.status === "FINISHED") break;
-    if (st.status === "ERROR" || st.status === "EXPIRED") throw new Error(`Instagram could not take the pictures (${st.detail || st.status}).`);
+    if (st.status === "ERROR" || st.status === "EXPIRED") throw new Error(`Instagram could not take the post (${st.detail || st.status}).`);
     log(`@${account.username}: Instagram is processing…`); await new Promise((r) => setTimeout(r, 3000));
   }
   const done = await worker<{ permalink: string }>("ig/publish", { method: "POST", body: { account: account.id, container: prep.container, keys: prep.keys } });
-  return done.permalink;
+  return { url: done.permalink, made: m };
 }
 
 // ---------------------------------------------------------------- view
 export function mountPublish(host: HTMLElement, ctx: ModCtx) {
-  let list: Post[] = [], pics: Media[] = [], open: string | null = sessionStorage.getItem("studio.pub.open");
+  let list: Post[] = [], pics: Media[] = [], arts: (Artwork | undefined)[] = [], open: string | null = sessionStorage.getItem("studio.pub.open");
+  let slide = 0, prevSrcs: IG.Src[] | null = null, prevKey = "", grid: Blob[] = [];
   let series: Series[] | null = null, accounts: { id: string; username: string; expires: number }[] | null = null, accErr = "", siteErr = "";
   let picker: "" | "gallery" = "", pickItems: { id: string; label: string; src: string; get: () => Promise<Blob> }[] = [];
   let busy = "", working = false;
@@ -168,16 +196,19 @@ export function mountPublish(host: HTMLElement, ctx: ModCtx) {
   async function load() {
     list = (await posts.list()).sort((a, b) => b.updated - a.updated);
     if (open && !cur()) open = null;
-    const p = cur(); pics = [];
+    const p = cur(); pics = []; arts = [];
     if (p) {
       const own = new Map((await media.list()).filter((m) => m.post === p.id).map((m) => [m.id, m]));
       for (const id of p.media) {
-        if (!id.startsWith("a:")) { const m = own.get(id); if (m) pics.push(m); continue; }
+        if (!id.startsWith("a:")) { const m = own.get(id); if (m) { pics.push(m); arts.push(undefined); } continue; }
         const a = await gallery.get(id.slice(2)); if (!a) continue;
         const isV = a.kind === "video", blob = isV ? a.blob : (await fullFile(a)) || a.blob;
+        arts.push(a);
         pics.push({ id, created: a.created, updated: a.updated, post: p.id, name: a.file.name, w: a.file.w || a.w || 1, h: a.file.h || a.h || 1, blob, art: a.id, ...(isV ? { video: { key: a.file.key, uploaded: a.file.uploaded, size: a.file.size } } : {}) });
       }
     }
+    const ids = new Set(p?.media.map((m) => m.slice(2)) || []);
+    grid = (await gallery.list()).filter((a) => a.blob && !ids.has(a.id)).sort((a, b) => b.created - a.created).slice(0, 5).map((a) => a.blob!);
     draw();
   }
   async function loadTargets() {
@@ -186,7 +217,7 @@ export function mountPublish(host: HTMLElement, ctx: ModCtx) {
     if (boardConn()) { try { accounts = (await worker<{ accounts: { id: string; username: string; expires: number }[] }>("ig/accounts")).accounts; accErr = ""; } catch (e) { accErr = (e as Error).message; accounts = null; } }
     draw();
   }
-  const caption = (p: Post) => { const tags = (p.caption.match(/#[\p{L}\p{N}_]+/gu) || []).length; return `${p.caption.length} / 2200 characters · ${tags} / 30 hashtags`; };
+  const caption = (p: Post) => { const tags = (p.caption.match(/#[\p{L}\p{N}_]+/gu) || []).length; return `${p.caption.length} / 2200 characters, ${tags} / 5 hashtags${tags > 5 ? " (Instagram refuses more than 5)" : ""}`; };
 
   function connections() {
     const c = webCfg();
@@ -226,13 +257,77 @@ export function mountPublish(host: HTMLElement, ctx: ModCtx) {
       <div class="pub-targets">
         <div class="pub-t"><label class="pl-pen"><input type="checkbox" data-t="web" ${p.web ? "checked" : ""} ${webCfg() ? "" : "disabled"}> Website</label>
           ${webCfg() ? `<select data-f="series" aria-label="Series">${(series || []).map((s) => `<option value="${esc(s.id)}" ${p.series === s.id ? "selected" : ""}>${esc(s.name)} (${s.works.length})</option>`).join("")}<option value="" ${!p.series || !(series || []).some((s) => s.id === p.series) ? "selected" : ""}>New series…</option></select>${!p.series || !(series || []).some((s) => s.id === p.series) ? `<input data-f="newSeries" value="${esc(p.newSeries)}" placeholder="New series name">` : ""}` : '<span class="m muted">Connect below</span>'}</div>
-        <div class="pub-t"><span class="m">Instagram</span>${accounts?.length ? accounts.map((a) => `<label class="pl-pen"><input type="checkbox" data-ig="${esc(a.id)}" ${p.ig.includes(a.id) ? "checked" : ""}> @${esc(a.username)}</label>`).join("") : '<span class="m muted">No accounts connected</span>'}
-          <div class="sk-seg" role="group" aria-label="Fit"><button data-x="fit" data-v="pad" aria-pressed="${p.fit === "pad"}">Fit on white</button><button data-x="fit" data-v="crop" aria-pressed="${p.fit === "crop"}">Crop</button></div>
-          ${pics.some((m) => m.video) ? `<span class="m muted">${pics.length === 1 ? "One video goes up as a Reel, also shown in your feed." : "Videos go into the carousel as they are; Instagram takes MP4 (H.264), 3 s to 15 min."}</span>` : ""}</div>
+        <div class="pub-t"><span class="m">Instagram</span>${accounts?.length ? accounts.map((a) => `<label class="pl-pen"><input type="checkbox" data-ig="${esc(a.id)}" ${p.ig.includes(a.id) ? "checked" : ""}> @${esc(a.username)}</label>`).join("") : '<span class="m muted">No accounts connected</span>'}</div>
       </div>
+      </div>
+      ${igSection(p)}
       <div class="row"><button class="btn primary" data-x="go" ${working || !pics.length ? "disabled" : ""}>Publish to selected</button>${canShare ? `<button class="btn" data-x="share" ${pics.length ? "" : "disabled"}>Share…</button>` : ""}<span class="m" data-busy>${esc(busy)}</span></div>
       ${p.history.length ? `<div class="pub-hist">${p.history.slice().reverse().map((h) => `<div class="row"><span class="m muted">${esc(new Date(h.at).toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" }))}</span><span>${esc(h.target)}</span><span class="m ${h.ok ? "" : "warn"}">${h.ok ? "Published" : "Failed"}</span>${h.url ? `<a href="${esc(h.url)}" target="_blank" rel="noopener">Open ↗</a>` : ""}${h.note ? `<span class="m muted">${esc(h.note)}</span>` : ""}</div>`).join("")}</div>` : ""}
       </div></section>${connections()}`;
+    paintIg();
+  }
+  // ------------------------------------------------ Instagram: format, template, preview, words
+  function igSection(p: Post) {
+    const S = igSet(p), reelOn = S.kind === "reel";
+    const list = reelOn ? IG.REEL : IG.CAROUSEL, curT = reelOn ? S.rtpl : S.tpl, note = list.find((t) => t.id === curT)?.note || "";
+    const f = factsOf(p, arts, 0), seed = p.seed || 1;
+    const hk = pics.length ? IG.hooks(f, S.kind, curT, seed) : [];
+    const have = new Set(IG.tagsIn(p.caption).map((t) => t.toLowerCase()));
+    const tags = pics.length ? IG.hashtags(f, S.kind, arts.some((a) => a && (a.source === "image" || a.source === "contact-sheet"))) : [];
+    const seg = (x: string, cur: string, opts: [string, string][]) => `<div class="sk-seg" role="group">${opts.map(([v, l]) => `<button data-x="${x}" data-v="${v}" aria-pressed="${cur === v}">${esc(l)}</button>`).join("")}</div>`;
+    const stage = reelOn
+      ? `<div class="ig-phone reel"><canvas data-ig="reel" width="270" height="480" aria-label="Reel preview"></canvas><div class="ig-safe" aria-hidden="true"><span>Instagram's buttons and caption sit here</span></div></div>`
+      : `<div class="ig-phone"><div class="ig-bar"><span class="ig-av"></span><span>@${esc(accounts?.find((a) => p.ig.includes(a.id))?.username || "account")}</span></div><canvas data-ig="slide" width="320" height="${Math.round(320 / IG.RATIOS[S.ratio])}" aria-label="Slide preview"></canvas>
+          <div class="ig-nav"><button class="btn small" data-x="igslide" data-v="-1" aria-label="Previous slide">←</button><span class="m" data-ig="dots"></span><button class="btn small" data-x="igslide" data-v="1" aria-label="Next slide">→</button></div>
+          <p class="ig-cap"><b>${esc(accounts?.find((a) => p.ig.includes(a.id))?.username || "account")}</b> ${esc((p.caption.split("\n")[0] || "").slice(0, 125))}${p.caption.length > 125 || p.caption.includes("\n") ? ' <span class="muted">more</span>' : ""}</p></div>`;
+    return `<div class="ig">
+      <div class="ig-ctl">
+        <div class="ig-row"><span class="m">Post as</span>${seg("igkind", S.kind, [["feed", "Carousel"], ["reel", "Reel"]])}</div>
+        <div class="ig-row"><span class="m">Template</span><div class="ig-chips">${list.map((t) => `<button class="ig-chip" data-x="igtpl" data-v="${t.id}" aria-pressed="${curT === t.id}">${esc(t.name)}</button>`).join("")}</div></div>
+        <p class="t ig-note">${esc(note)}</p>
+        ${reelOn ? `<p class="t ig-note">Reels are 1080 × 1920. Made in your browser in real time, saved to the Gallery, then posted. Instagram adds music only in its app.</p>` : `<div class="ig-row"><span class="m">Shape</span>${seg("igratio", S.ratio, [["4:5", "4:5 tall"], ["1:1", "1:1"], ["1.91:1", "1.91:1 wide"]])}</div>`}
+        <div class="ig-row"><span class="m">Sheet</span>${seg("igpaper", S.paper, [["white", "White"], ["warm", "Warm"], ["black", "Black"]])}</div>
+        <div class="ig-words">
+          <div class="ig-row"><span class="m">Hook</span><button class="btn small" data-x="shuffle">Other ideas</button></div>
+          ${hk.map((h, i) => `<button class="ig-hook" data-x="hook" data-i="${i}">${esc(h)}</button>`).join("") || '<p class="t muted">Add work to get ideas.</p>'}
+          <div class="ig-row"><span class="m">Caption</span><button class="btn small" data-x="details" ${pics.length ? "" : "disabled"}>Add title, medium and edition</button></div>
+          <div class="ig-row"><span class="m">Hashtags ${have.size} / 5</span></div>
+          <div class="ig-chips">${tags.map((t) => `<button class="ig-chip" data-x="tag" data-v="${esc(t)}" aria-pressed="${have.has(t.toLowerCase())}">${esc(t)}</button>`).join("")}</div>
+          <p class="t ig-note">Five at most since December 2025. Specific beats popular: two about the work, two about the medium, one local.</p>
+        </div>
+      </div>
+      <div class="ig-prev">
+        ${stage}
+        <div class="ig-gridwrap"><span class="m muted">Profile grid (cropped to 3:4)</span><div class="ig-grid"><canvas data-ig="cover" width="120" height="160" aria-label="How the post sits on your profile grid"></canvas>${grid.slice(0, 5).map((b) => `<img src="${blobUrl(b)}" alt="">`).join("")}</div></div>
+        <p class="t muted" data-ig="msg"></p>
+      </div>
+    </div>`;
+  }
+  async function paintIg() {
+    const p = cur(); if (!p) return;
+    const msg = host.querySelector<HTMLElement>('[data-ig="msg"]'); const S = igSet(p);
+    if (!pics.length) { if (msg) msg.textContent = "Add work to see the preview."; return; }
+    const key = pics.map((m) => m.id).join("|");
+    if (key !== prevKey || !prevSrcs) { prevKey = key; try { prevSrcs = await srcsOf(pics, arts, false); } catch (e) { if (msg) msg.textContent = (e as Error).message; return; } await IG.fontsReady(); }
+    const srcs = prevSrcs!, f = factsOf(p, arts, 0), info = infoOf(f);
+    const cover = host.querySelector<HTMLCanvasElement>('[data-ig="cover"]');
+    const crop34 = (src: HTMLCanvasElement) => { if (!cover) return; const x = cover.getContext("2d")!; const r = 3 / 4, sw = Math.min(src.width, src.height * r), sh = sw / r; x.clearRect(0, 0, cover.width, cover.height); x.drawImage(src, (src.width - sw) / 2, (src.height - sh) / 2, sw, sh, 0, 0, cover.width, cover.height); };
+    if (S.kind === "reel") {
+      const cv = host.querySelector<HTMLCanvasElement>('[data-ig="reel"]'); if (!cv) return;
+      if (S.rtpl === "asis") { const x = cv.getContext("2d")!; x.fillStyle = "#111"; x.fillRect(0, 0, cv.width, cv.height); const s = srcs[0]; const k = Math.min(cv.width / s.w, cv.height / s.h); x.drawImage(s.img, (cv.width - s.w * k) / 2, (cv.height - s.h * k) / 2, s.w * k, s.h * k); crop34(cv); if (msg) msg.textContent = pics.length === 1 && pics[0].video ? "Your video goes up untouched." : "As exported needs exactly one video."; return; }
+      if (!srcs.some((s) => !s.video)) { if (msg) msg.textContent = "This template is made from pictures."; return; }
+      const r = IG.reel(S.rtpl, srcs, S.paper, info), x = cv.getContext("2d")!; const t0 = performance.now(); let first = true;
+      const tick = () => { if (!cv.isConnected) return; const t = ((performance.now() - t0) / 1000) % r.dur; r.draw(x, t, cv.width, cv.height); if (first) { first = false; crop34(cv); } requestAnimationFrame(tick); };
+      tick(); if (msg) msg.textContent = `${Math.round(r.dur)} seconds, silent.`; return;
+    }
+    const R = IG.RATIOS[S.ratio], slides = IG.carousel(S.tpl, srcs, S.paper, info, R);
+    const n = Math.min(10, slides.length); slide = Math.max(0, Math.min(slide, n - 1));
+    const cv = host.querySelector<HTMLCanvasElement>('[data-ig="slide"]'); if (!cv) return;
+    const draw1 = (into: HTMLCanvasElement, i: number) => { const sl = slides[i], x = into.getContext("2d")!; if ("video" in sl) { const s = srcs[sl.video]; x.fillStyle = "#111"; x.fillRect(0, 0, into.width, into.height); const k = Math.max(into.width / s.w, into.height / s.h); x.drawImage(s.img, (into.width - s.w * k) / 2, (into.height - s.h * k) / 2, s.w * k, s.h * k); x.fillStyle = "#fff"; x.font = "12px 'IBM Plex Mono', monospace"; x.fillText("video", 10, 20); } else sl.draw(x, into.width, into.height); };
+    draw1(cv, slide);
+    const off = document.createElement("canvas"); off.width = 320; off.height = Math.round(320 / R); draw1(off, 0); crop34(off);
+    const dots = host.querySelector('[data-ig="dots"]'); if (dots) dots.textContent = `${slide + 1} / ${n}`;
+    if (msg) msg.textContent = slides.length > 10 ? "Instagram takes 10 slides; the rest are left out." : `${n} slide${n === 1 ? "" : "s"} at 1440 × ${Math.round(1440 / R)}.`;
   }
   async function addBlob(blob: Blob, name: string) {
     const p = cur(); if (!p) return;
@@ -265,6 +360,28 @@ export function mountPublish(host: HTMLElement, ctx: ModCtx) {
       await posts.save(p); ctx.changed(); await load();
     }
     else if (x === "fit" && p) { p.fit = b.dataset.v as Post["fit"]; save(p.id, cur); draw(); }
+    else if (x === "igkind" && p) { p.kind = b.dataset.v as Post["kind"]; if (p.kind === "reel" && !p.rtpl) p.rtpl = pics.length === 1 && pics[0].video ? "asis" : "pan"; slide = 0; save(p.id, cur); draw(); }
+    else if (x === "igtpl" && p) { if (igSet(p).kind === "reel") p.rtpl = b.dataset.v as IG.ReelId; else p.tpl = b.dataset.v as IG.CarouselId; slide = 0; save(p.id, cur); draw(); }
+    else if (x === "igratio" && p) { p.ratio = b.dataset.v as IG.Ratio; save(p.id, cur); draw(); }
+    else if (x === "igpaper" && p) { p.paper = b.dataset.v as IG.Paper; save(p.id, cur); draw(); }
+    else if (x === "igslide" && p) { slide += +b.dataset.v!; paintIg(); }
+    else if (x === "shuffle" && p) { p.seed = (p.seed || 1) + 1; save(p.id, cur); draw(); }
+    else if (x === "hook" && p) {
+      const h = b.textContent || ""; let c = p.caption;
+      if (p.hook && c.startsWith(p.hook)) c = c.slice(p.hook.length).replace(/^\n+/, "");
+      p.caption = c ? `${h}\n\n${c}` : h; p.hook = h; save(p.id, cur); draw();
+    }
+    else if (x === "details" && p) {
+      const d = IG.body(factsOf(p, arts, 0)); if (!d || p.caption.includes(d)) return;
+      const tagAt = p.caption.search(/(^|\n)#/); const head = tagAt < 0 ? p.caption : p.caption.slice(0, tagAt), tail = tagAt < 0 ? "" : p.caption.slice(tagAt);
+      p.caption = [head.trimEnd(), d, tail.trim()].filter(Boolean).join("\n\n"); save(p.id, cur); draw();
+    }
+    else if (x === "tag" && p) {
+      const t = b.dataset.v!, re = new RegExp(`(^|\\s)${t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?=\\s|$)`, "iu");
+      if (re.test(p.caption)) p.caption = p.caption.replace(re, "$1").replace(/[ \t]{2,}/g, " ").replace(/\s+$/, "");
+      else { if (IG.tagsIn(p.caption).length >= 5) { ctx.toast("Instagram takes 5 hashtags at most. Take one off first."); return; } p.caption = /(^|\n)#\S/.test(p.caption) ? `${p.caption.trimEnd()} ${t}` : `${p.caption.trimEnd()}${p.caption.trim() ? "\n\n" : ""}${t}`; }
+      save(p.id, cur); draw();
+    }
     else if (x === "share" && p) {
       const files: File[] = [];
       for (const [i, m] of pics.entries()) { const a = m.art ? await gallery.get(m.art) : undefined; const f = a ? (await fullFile(a)) || m.blob! : m.blob!; files.push(new File([f], a ? a.file.name : `${(p.title || "studio").replace(/[^\w -]+/g, "") || "studio"} ${i + 1}.jpg`, { type: a ? a.file.type : "image/jpeg" })); }
@@ -274,11 +391,15 @@ export function mountPublish(host: HTMLElement, ctx: ModCtx) {
       const targets = [...(p.web && webCfg() ? ["web"] : []), ...p.ig.filter((id) => accounts?.some((a) => a.id === id))];
       if (!targets.length) { ctx.toast("Pick the website or an Instagram account first."); return; }
       if (p.ig.length && pics.length > 10) { ctx.toast("Instagram takes ten pictures at most."); return; }
+      if (p.ig.length && IG.tagsIn(p.caption).length > 5) { ctx.toast("Instagram refuses more than 5 hashtags. Take some off first."); return; }
       working = true; draw();
+      let made: Awaited<ReturnType<typeof toInstagram>>["made"] | undefined;
       for (const t of targets) {
         const name = t === "web" ? "Website" : `Instagram @${accounts!.find((a) => a.id === t)!.username}`;
         try {
-          const url = t === "web" ? await toWebsite(p, pics, setBusy) : await toInstagram(p, pics, accounts!.find((a) => a.id === t)!, setBusy);
+          let url: string;
+          if (t === "web") url = await toWebsite(p, pics, setBusy);
+          else { const r = await toInstagram(p, pics, arts, accounts!.find((a) => a.id === t)!, setBusy, made); url = r.url; made = r.made; }
           p.history.push({ at: Date.now(), target: name, ok: true, url, note: t === "web" ? "Live in about a minute" : "" });
           for (const m of pics) if (m.art) { const a = await gallery.get(m.art); if (a) { a.history.push({ at: Date.now(), target: name, ok: true, url }); await gallery.save(a); } }
         }
