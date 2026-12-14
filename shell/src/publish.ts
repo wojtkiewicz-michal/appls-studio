@@ -219,9 +219,13 @@ export function mountPublish(host: HTMLElement, ctx: ModCtx) {
   }
   const caption = (p: Post) => { const tags = (p.caption.match(/#[\p{L}\p{N}_]+/gu) || []).length; return `${p.caption.length} / 2200 characters, ${tags} / 5 hashtags${tags > 5 ? " (Instagram refuses more than 5)" : ""}`; };
 
+  let showPub = false, pubAll = false, showConn = false;
   function connections() {
     const c = webCfg();
-    return `<section class="pn work span12"><div class="head"><span class="c">P.03</span><span class="t">Where it can go</span></div><div class="body pub-conn">
+    const ok = !!c && !!accounts?.length;
+    const sum = [c ? `website ${c.repo}` : "website not connected", accounts?.length ? accounts.map((a) => "@" + a.username).join(", ") : boardConn() ? "no Instagram account" : "Instagram needs the board"].join(", ");
+    if (ok && !showConn) return `<div class="pub-fold"><button class="btn small" data-x="conn" aria-expanded="false">Connections</button><span class="m muted">${esc(sum)}</span></div>`;
+    return `<section class="pn work span12"><div class="head"><span class="c">P.03</span><span class="t">Where it can go</span>${ok ? '<button class="btn small r" data-x="conn" aria-expanded="true">Hide</button>' : ""}</div><div class="body pub-conn">
       <div><div class="m">Website</div>${c ? `<p class="t">${esc(c.owner)}/${esc(c.repo)} · ${series ? `${series.length} series` : siteErr ? `<span class="warn">${esc(siteErr)}</span>` : "checking…"}</p><button class="btn small" data-x="web-off">Disconnect</button>`
         : `<p class="t">Same connection as the website's /admin portal (shared on this device). A fine-grained token for the website repository only, Contents: read and write.</p>
         <form class="grid2" data-x="web-form"><div class="field"><label>Owner</label><input name="owner" value="wojtkiewicz-michal"></div><div class="field"><label>Repository</label><input name="repo" value="website"></div>
@@ -237,9 +241,21 @@ export function mountPublish(host: HTMLElement, ctx: ModCtx) {
   function drawNow() {
     const p = cur();
     if (!p) {
-      host.innerHTML = `<section class="pn work span12"><div class="head"><span class="c">P.01</span><span class="t">Publish</span><span class="r m">${list.length} posts</span></div>
-        <div class="body"><div class="row"><button class="btn primary" data-x="new">New post</button></div>
-        ${list.length ? `<div class="pub-list">${list.map((x) => { const last = x.history[x.history.length - 1]; return `<button class="pub-row" data-x="open" data-id="${esc(x.id)}"><span class="nm">${esc(x.title || x.caption.slice(0, 60) || "Untitled post")}</span><span class="m muted">${x.media.length} picture${x.media.length === 1 ? "" : "s"}</span><span class="m">${x.history.some((h) => h.ok) ? "Published" : "Draft"}</span><span class="m muted">${last ? esc(new Date(last.at).toLocaleDateString("en-GB")) : ""}</span></button>`; }).join("")}</div>` : '<p class="empty" style="padding:8px 0">No posts yet.</p>'}
+      const done = (x: Post) => x.history.some((h) => h.ok);
+      const when = (x: Post) => x.history[x.history.length - 1]?.at || x.updated || x.created;
+      const drafts = list.filter((x) => !done(x)).sort((a, b) => (b.updated || b.created) - (a.updated || a.created));
+      const pub = list.filter(done).sort((a, b) => when(b) - when(a));
+      const name = (x: Post) => esc(x.title || x.caption.split("\n")[0].slice(0, 60) || "Untitled post");
+      const n = (x: Post) => `${x.media.length} ${x.media.length === 1 ? "work" : "works"}`;
+      const where = (x: Post) => [...new Set(x.history.filter((h) => h.ok).map((h) => h.target === "web" ? "website" : "Instagram"))].join(", ");
+      const draftRows = drafts.map((x) => `<div class="pub-row2"><button class="pub-open" data-x="open" data-id="${esc(x.id)}"><span class="nm">${name(x)}</span><span class="m muted">${n(x)}${x.kind === "reel" ? ", reel" : ""}</span></button><button class="btn small" data-x="del-row" data-id="${esc(x.id)}" aria-label="Delete draft ${name(x)}">Delete</button></div>`).join("");
+      const shownPub = pubAll ? pub : pub.slice(0, 8);
+      const pubRows = shownPub.map((x) => { const link = [...x.history].reverse().find((h) => h.ok && h.url)?.url; return `<div class="pub-row2 done"><button class="pub-open" data-x="open" data-id="${esc(x.id)}"><span class="nm">${name(x)}</span><span class="m muted">${esc(where(x))}</span><span class="m muted">${esc(new Date(when(x)).toLocaleDateString("en-GB"))}</span></button>${link ? `<a class="btn small" href="${esc(link)}" target="_blank" rel="noopener">View</a>` : ""}<button class="btn small" data-x="del-row" data-id="${esc(x.id)}" aria-label="Remove ${name(x)} from the list">Remove</button></div>`; }).join("");
+      host.innerHTML = `<section class="pn work span12"><div class="head"><span class="c">P.01</span><span class="t">Posts</span><span class="r m">${drafts.length} ${drafts.length === 1 ? "draft" : "drafts"}</span></div>
+        <div class="body"><div class="row"><button class="btn primary" data-x="new">New post</button>${drafts.length > 1 ? '<button class="btn small" data-x="del-drafts">Delete all drafts</button>' : ""}</div>
+        ${drafts.length ? `<div class="pub-list">${draftRows}</div>` : '<p class="t muted" style="margin:4px 0 0">No drafts. Select works in Artworks and choose Publish, or start a new post.</p>'}
+        ${pub.length ? `<div class="pub-fold"><button class="btn small" data-x="pubfold" aria-expanded="${showPub}">${showPub ? "Hide published" : `Published (${pub.length})`}</button></div>
+        ${showPub ? `<div class="pub-list">${pubRows}</div>${pub.length > 8 ? `<div class="row"><button class="btn small" data-x="puball">${pubAll ? "Show the latest 8" : `Show all ${pub.length}`}</button><button class="btn small" data-x="pubclear">Remove published older than 30 days</button></div>` : ""}<p class="t muted" style="margin:6px 0 0">Removing a post here only clears it from Studio; what is on Instagram and the website stays.</p>` : ""}` : ""}
         </div></section>${connections()}`;
       return;
     }
@@ -344,6 +360,19 @@ export function mountPublish(host: HTMLElement, ctx: ModCtx) {
     if (x === "new") { const t = Date.now(); const n: Post = { id: newId(), created: t, updated: t, title: "", caption: "", media: [], fit: "pad", web: !!webCfg(), series: "", newSeries: "", ig: [], history: [] }; await posts.save(n); open = n.id; sessionStorage.setItem("studio.pub.open", n.id); await load(); ctx.changed(); }
     else if (x === "open") { open = b.dataset.id!; sessionStorage.setItem("studio.pub.open", open); picker = ""; await load(); }
     else if (x === "back") { open = null; sessionStorage.removeItem("studio.pub.open"); picker = ""; await load(); }
+    else if (x === "conn") { showConn = !showConn; draw(); }
+    else if (x === "pubfold") { showPub = !showPub; draw(); }
+    else if (x === "puball") { pubAll = !pubAll; draw(); }
+    else if (x === "del-row" || x === "del-drafts" || x === "pubclear") {
+      const done = (q: Post) => q.history.some((h) => h.ok);
+      const cut = Date.now() - 30 * 864e5;
+      const gone = x === "del-row" ? list.filter((q) => q.id === b.dataset.id) : x === "del-drafts" ? list.filter((q) => !done(q)) : list.filter((q) => done(q) && (q.history[q.history.length - 1]?.at || 0) < cut);
+      if (!gone.length) { ctx.toast("Nothing to remove."); return; }
+      const msg = x === "del-drafts" ? `Delete all ${gone.length} drafts on all devices?` : x === "pubclear" ? `Remove ${gone.length} published posts from Studio? They stay on Instagram and the website.` : done(gone[0]) ? "Remove this post from Studio? It stays on Instagram and the website." : "Delete this draft on all devices?";
+      if (!confirm(msg)) return;
+      for (const q of gone) { for (const id of q.media) if (!id.startsWith("a:")) await media.remove(id); await posts.remove(q.id); }
+      await load(); ctx.changed(); ctx.toast(gone.length === 1 ? "Removed." : `${gone.length} removed.`);
+    }
     else if (x === "del" && p) { if (!confirm("Delete this post from Studio on all devices? Anything already published stays online.")) return; for (const m of pics) if (!m.art) await media.remove(m.id); await posts.remove(p.id); open = null; await load(); ctx.changed(); }
     else if (x === "add-files") { for (const f of await pickFile("image/*", true)) await addBlob(f, f.name); }
     else if (x === "pick") {
