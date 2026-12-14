@@ -345,9 +345,10 @@ textarea{min-height:96px;resize:vertical;line-height:1.5}
 /* Posts list: drafts up front, published folded away */
 .pub-row2{display:flex;align-items:center;gap:8px;border-bottom:1px solid var(--field)}
 .pub-row2:first-child{border-top:1px solid var(--field)}
-.pub-open{all:unset;box-sizing:border-box;flex:1;min-width:0;display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:16px;align-items:center;min-height:44px;padding:0 4px;cursor:pointer}
+.pub-open{all:unset;box-sizing:border-box;flex:1;min-width:0;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:16px;align-items:center;min-height:44px;padding:0 4px;cursor:pointer}
 .pub-open:hover .nm{text-decoration:underline}
 .pub-open:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
 .pub-open .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pub-row2.done .nm{color:var(--muted,#66635C)}
 .pub-fold{display:flex;align-items:center;gap:12px;margin-top:12px;flex-wrap:wrap}
+.pub-d{display:inline-block;min-width:9ch;margin-right:12px;font-variant-numeric:tabular-nums}
