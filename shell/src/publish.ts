@@ -91,21 +91,55 @@ async function toWebsite(p: Post, pics: Media[], log: (m: string) => void): Prom
 }
 
 /** Instagram takes JPEG between 4:5 and 1.91:1; a carousel uses the first picture's shape for all. */
+/** Instagram keeps pictures at most 1440 px wide, ratio 4:5 to 1.91:1, as JPEG. Made from the full-resolution file:
+ *  stepwise halving before the last resize keeps fine plotter lines from breaking up (moiré), SVG is drawn at size. */
+async function igJpeg(src: Blob, isSvg: boolean, r: number, fit: Post["fit"]): Promise<string> {
+  const url = URL.createObjectURL(src); const im = new Image(); im.src = url; await im.decode(); URL.revokeObjectURL(url);
+  const W = 1440, H = Math.round(1440 / r);
+  const iw = im.naturalWidth || 1440, ih = im.naturalHeight || 1440;
+  const k = fit === "crop" ? Math.max(W / iw, H / ih) : Math.min(W / iw, H / ih);
+  const dw = iw * k, dh = ih * k;
+  let source: CanvasImageSource = im, sw = iw, sh = ih;
+  if (!isSvg) while (sw / 2 >= dw * 1.5) { // halve until close to the target, then one high-quality resize
+    const c = document.createElement("canvas"); c.width = Math.round(sw / 2); c.height = Math.round(sh / 2);
+    const cx = c.getContext("2d")!; cx.imageSmoothingQuality = "high"; cx.drawImage(source, 0, 0, c.width, c.height);
+    source = c; sw = c.width; sh = c.height;
+  }
+  const cv = document.createElement("canvas"); cv.width = W; cv.height = H; const x = cv.getContext("2d")!;
+  x.fillStyle = "#FFFFFF"; x.fillRect(0, 0, W, H); x.imageSmoothingQuality = "high";
+  x.drawImage(source, (W - dw) / 2, (H - dh) / 2, dw, dh);
+  for (const q of [0.95, 0.92, 0.88]) { const b = await new Promise<Blob>((res) => cv.toBlob((bb) => res(bb!), "image/jpeg", q)); if (b.size < 8e6) return b64(b); }
+  throw new Error("The picture is too detailed for Instagram's 8 MB limit.");
+}
+/** Instagram takes H.264 video with AAC sound in MP4; VP9 or Opus (made by some browsers) is refused. */
+async function checkVideo(b: Blob) {
+  const head = new TextDecoder("latin1").decode(new Uint8Array(await b.slice(0, Math.min(b.size, 4e6)).arrayBuffer()));
+  const tail = b.size > 4e6 ? new TextDecoder("latin1").decode(new Uint8Array(await b.slice(-4e6).arrayBuffer())) : "";
+  const t = head + tail;
+  if (/vp09|av01/.test(t)) throw new Error("This video is VP9 or AV1, which Instagram does not take. Export it again in Chrome or Edge on the PC (H.264).");
+  if (/Opus|opus/.test(t)) throw new Error("This video's sound is Opus, which Instagram does not take. Export it again in Chrome or Edge on the PC (AAC sound).");
+}
+/** The public link Instagram fetches from must answer without the Cloudflare login. */
+async function checkPublicLink() {
+  const ping = await worker<{ pub?: string }>("ping");
+  if (!ping.pub) throw new Error("Deploy the latest board worker.js first (it tells Studio where Instagram fetches from).");
+  let ok = false;
+  try { const r = await fetch(`${ping.pub}/pub/${"0".repeat(32)}.jpg`, { mode: "cors", credentials: "omit", redirect: "manual", cache: "no-store" }); ok = r.status === 404 && r.headers.get("x-boards-pub") === "1"; } catch { ok = false; }
+  if (!ok) throw new Error(`Instagram cannot fetch from ${ping.pub}: it is not set up yet or still behind the Cloudflare login. Set up the “boards-pub” Worker (see the steps in Studio's build notes).`);
+}
 async function forInstagram(pics: Media[], fit: Post["fit"]): Promise<({ image: string } | { video: string })[]> {
   const clampR = (r: number) => Math.min(1.91, Math.max(0.8, r));
   const R = clampR(pics[0].w / pics[0].h);
   const out: ({ image: string } | { video: string })[] = [];
+  await checkPublicLink();
   if (pics.some((m) => m.video && !m.video.uploaded)) { await uploadPending(); for (const m of pics) if (m.video && m.art) { const a = await gallery.get(m.art); if (a) m.video.uploaded = a.file.uploaded; } }
   for (const m of pics) {
-    if (m.video) { if (!m.video.uploaded) throw new Error("The video is not in storage yet (it uploads from the device that made it when you Sync)."); out.push({ video: m.video.key }); continue; }
-    const url = URL.createObjectURL(m.blob!); const im = new Image(); im.src = url; await im.decode(); URL.revokeObjectURL(url);
-    const r = pics.length > 1 ? R : clampR(im.naturalWidth / im.naturalHeight);
-    const W = r >= 1 ? 1440 : Math.round(1440 * r), H = r >= 1 ? Math.round(1440 / r) : 1440;
-    const cv = document.createElement("canvas"); cv.width = W; cv.height = H; const x = cv.getContext("2d")!;
-    x.fillStyle = "#FFFFFF"; x.fillRect(0, 0, W, H); x.imageSmoothingQuality = "high";
-    const k = fit === "crop" ? Math.max(W / im.naturalWidth, H / im.naturalHeight) : Math.min(W / im.naturalWidth, H / im.naturalHeight);
-    const w = im.naturalWidth * k, h = im.naturalHeight * k; x.drawImage(im, (W - w) / 2, (H - h) / 2, w, h);
-    out.push({ image: await b64(await new Promise<Blob>((res) => cv.toBlob((b) => res(b!), "image/jpeg", 0.9))) });
+    const a = m.art ? await gallery.get(m.art) : undefined;
+    const full = a ? await fullFile(a) : m.blob!;
+    if (!full) throw new Error(`The full-size file of “${a?.title}” is not on this device or in storage yet. Sync on the device that made it.`);
+    if (m.video) { if (!m.video.uploaded) throw new Error("The video is not in storage yet (it uploads from the device that made it when you Sync)."); await checkVideo(full); out.push({ video: m.video.key }); continue; }
+    const r = pics.length > 1 ? R : clampR(m.w / m.h);
+    out.push({ image: await igJpeg(full, a?.kind === "svg" || full.type === "image/svg+xml", r, fit) });
   }
   return out;
 }

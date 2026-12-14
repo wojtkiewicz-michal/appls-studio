@@ -1,6 +1,6 @@
 // Personal Project Dashboard: Cloudflare Worker
 // Serves the board app, stores board data in D1 (binding: DB) and images in R2 (binding: BUCKET).
-// Paste this whole file into the Worker editor in the Cloudflare dashboard. Build 202612141400.
+// Paste this whole file into the Worker editor in the Cloudflare dashboard. Build 202612141500.
 // 13 Dec 2026: APPLS Studio (wojtkiewicz-michal.github.io/appls-studio/board/) may call /api from its own address.
 // Access still guards everything: Studio sends a Cloudflare Access service token with each request.
 // 14 Dec 2026: Instagram publishing for Studio's Publish module. Account tokens are kept in D1 (table ig_accounts) and
@@ -9,7 +9,9 @@
 // 14 Dec 2026: Studio's Gallery keeps full files (images, SVG, MP4 video up to 95 MB) in R2 through /api/assets.
 // Videos for Instagram are not copied: a one-time link /pub/<random>.mp4 points at the Gallery file until published.
 
-const VERSION = '202612141400';
+const VERSION = '202612141500';
+// Instagram fetches post files from the separate public Worker "boards-pub" (no Access). Set a variable PUB_ORIGIN to override.
+const PUB_ORIGIN = 'https://boards-pub.wojtkiewicz-michal.workers.dev';
 // Two kinds of Meta token: Instagram Login (graph.instagram.com, Instagram User token) and Unified Login, which new apps
 // get (graph.facebook.com, Business Integration System User token, accounts from /me/assigned_instagram_accounts).
 const HOSTS = { instagram: 'https://graph.instagram.com', facebook: 'https://graph.facebook.com' };
@@ -222,7 +224,7 @@ async function instagram(req, env, url, p) {
       const items = (Array.isArray(b.items) ? b.items : (Array.isArray(b.images) ? b.images.map((x) => ({ image: x })) : [])).slice(0, 10);
       if (!items.length) return json({ error: 'Nothing to post.' }, 400);
       const caption = String(b.caption || '').slice(0, 2200);
-      const origin = url.origin, keys = [], urls = [];
+      const origin = (env.PUB_ORIGIN || PUB_ORIGIN).replace(/\/+$/, ''), keys = [], urls = [];
       await pubSchema(env.DB);
       for (const it of items) {
         const tok = crypto.randomUUID().replace(/-/g, '');
@@ -279,7 +281,7 @@ async function instagram(req, env, url, p) {
 async function api(req, env, url) {
   const p = url.pathname.slice(5);
   if (p.startsWith('ig/')) return instagram(req, env, url, p);
-  if (p === 'ping') return json({ ok: true, version: VERSION, db: !!env.DB, bucket: !!env.BUCKET });
+  if (p === 'ping') return json({ ok: true, version: VERSION, db: !!env.DB, bucket: !!env.BUCKET, pub: (env.PUB_ORIGIN || PUB_ORIGIN).replace(/\/+$/, '') });
   if (p === 'push' && req.method === 'POST') return push(req, env);
   if (p === 'pull' && req.method === 'GET') return pull(url, env);
   if (p === 'link' && req.method === 'GET') return linkTitle(url);
