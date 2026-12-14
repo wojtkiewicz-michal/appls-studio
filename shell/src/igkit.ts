@@ -15,6 +15,7 @@ export const CAROUSEL = [
   { id: "plate", name: "Plate", note: "Each work centred on the sheet with wide margins and a quiet caption line." },
   { id: "offset", name: "Off-grid", note: "Works held small and off-centre, alternating corners, with a hairline and plate number in the empty space." },
   { id: "detail", name: "Detail walk", note: "The whole work, then three extreme close-ups where the ink is densest: the pen line at full size." },
+  { id: "bleeddetail", name: "Bleed + details", note: "Every work full bleed, with close-ups (at least two, ×3 and ×6) spread through the carousel, each straight after its work." },
   { id: "continuous", name: "Continuous", note: "One work laid across the slides as a single strip: swiping walks along it." },
   { id: "index", name: "Index", note: "A typographic title slide listing the plates, then the works." },
   { id: "bleed", name: "Full bleed", note: "Each work fills the frame, cropped to the shape." },
@@ -124,11 +125,32 @@ export function carousel(tpl: CarouselId, srcs: Src[], paper: Paper, info: Info,
     if (n > 1) label(x, `${num(i)} / ${num(n - 1)}`, W * 0.019, W - m, H - m * 0.62, P.mute, "right");
   };
   const vids = (s: Src, i: number, make: () => Draw): Slide => (s.video ? { video: i } : { draw: make() });
+  const closeUp = (s: Src, p0: { x: number; y: number }, zoom: number): Draw => (x, W, H) => {
+    bg(x, W, H); const base = Math.max(W / s.w, H / s.h) * zoom; const p = refine(s, p0, Math.min(1, 2.2 / zoom)); const sw = W / base, sh = H / base;
+    const sx = Math.min(Math.max(0, p.x * s.w - sw / 2), s.w - sw), sy = Math.min(Math.max(0, p.y * s.h - sh / 2), s.h - sh);
+    put(x, s, sx, sy, sw, sh, 0, 0, W, H);
+    const tw = W * 0.2, th = W * 0.055; x.fillStyle = P.bg; x.fillRect(0, H - th, tw, th);
+    label(x, `detail ×${zoom}`, W * 0.018, W * 0.03, H - th * 0.36, P.ink);
+  };
+  const bleed = (s: Src): Draw => (x, W, H) => { bg(x, W, H); const k = Math.max(W / s.w, H / s.h); const sw = W / k, sh = H / k; put(x, s, (s.w - sw) / 2, (s.h - sh) / 2, sw, sh, 0, 0, W, H); };
 
-  if (tpl === "bleed") return srcs.map((s, i) => vids(s, i, () => (x, W, H) => {
-    bg(x, W, H); const k = Math.max(W / s.w, H / s.h); const sw = W / k, sh = H / k;
-    put(x, s, (s.w - sw) / 2, (s.h - sh) / 2, sw, sh, 0, 0, W, H);
-  }));
+  if (tpl === "bleed") return srcs.map((s, i) => vids(s, i, () => bleed(s)));
+  if (tpl === "bleeddetail") {
+    // keep room for at least two close-ups within Instagram's 10
+    const stills = srcs.map((s, i) => ({ s, i })).filter((o) => !o.s.video);
+    const works = srcs.slice(0, 8); if (!stills.length) return works.map((_, i) => ({ video: i }));
+    const nd = Math.max(2, Math.min(10 - works.length, Math.ceil(works.length / 2)));
+    const shown = stills.filter((o) => o.i < works.length);
+    // which works get a close-up: spread evenly; a single work (or too few) gets several at different places
+    const plan: { at: number; s: Src; k: number; z: number }[] = [];
+    for (let d = 0; d < nd; d++) { const o = shown[Math.floor(((d + 0.5) * shown.length) / nd)] || shown[0]; plan.push({ at: o.i, s: o.s, k: plan.filter((q) => q.s === o.s).length, z: d % 2 === 0 ? 3 : 6 }); }
+    const out: Slide[] = [];
+    works.forEach((s, i) => {
+      out.push(s.video ? { video: i } : { draw: bleed(s) });
+      plan.filter((q) => q.at === i).forEach((q) => { const pts = inkPoints(q.s, 3); out.push({ draw: closeUp(q.s, pts[q.k % pts.length], q.z) }); });
+    });
+    return out.slice(0, 10);
+  }
   if (tpl === "offset") return srcs.map((s, i) => vids(s, i, () => (x, W, H) => {
     bg(x, W, H); const m = W * 0.08;
     const f = fit(s, W * 0.58, H * 0.6); const left = i % 2 === 0;
@@ -146,14 +168,7 @@ export function carousel(tpl: CarouselId, srcs: Src[], paper: Paper, info: Info,
       out.push({ draw: plate(s, i, srcs.length) });
       if (i !== first) return;
       const zooms = [3, 5, 8];
-      inkPoints(s, 3).forEach((p0, j) => out.push({ draw: (x, W, H) => {
-        bg(x, W, H); const base = Math.max(W / s.w, H / s.h) * zooms[j];
-        const p = refine(s, p0, Math.min(1, 2.2 / zooms[j])); const sw = W / base, sh = H / base;
-        const sx = Math.min(Math.max(0, p.x * s.w - sw / 2), s.w - sw), sy = Math.min(Math.max(0, p.y * s.h - sh / 2), s.h - sh);
-        put(x, s, sx, sy, sw, sh, 0, 0, W, H);
-        const tw = W * 0.2, th = W * 0.055; x.fillStyle = P.bg; x.fillRect(0, H - th, tw, th);
-        label(x, `detail ×${zooms[j]}`, W * 0.018, W * 0.03, H - th * 0.36, P.ink);
-      } }));
+      inkPoints(s, 3).forEach((p0, j) => out.push({ draw: closeUp(s, p0, zooms[j]) }));
     });
     return out.slice(0, 10);
   }
@@ -270,7 +285,7 @@ export function hooks(f: Facts, kind: "feed" | "reel", tpl: string, seed: number
   if (gen) out.push("The code wrote the rules. The pen kept breaking them.", "Made by rule, finished by accident.", "No brush, no hand on the paper. Still a drawing.");
   if (f.version > 1) out.push(`${f.version} versions. This is the one that stayed.`);
   if (/pen|ink|plot/i.test(f.medium)) out.push("Every mark here was drawn, not printed.");
-  if (tpl === "detail") out.push("From across the room, one thing. Up close, only line.", "Swipe for the line at full size.");
+  if (tpl === "detail" || tpl === "bleeddetail") out.push("From across the room, one thing. Up close, only line.", "Swipe for the line at full size.");
   if (tpl === "continuous") out.push(`One sheet over ${f.slides} frames. Swipe slowly.`);
   if (tpl === "offset" || tpl === "index") out.push("Leave room around a thing and it gets louder.");
   if (kind === "reel") out.push("Sound off. Watch the line.", "Slower than your thumb wants.");
