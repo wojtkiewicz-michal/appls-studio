@@ -86,7 +86,7 @@ async function toWebsite(p: Post, pics: Media[], log: (m: string) => void): Prom
       const cm = await gh<{ sha: string }>(c, "/git/commits", { method: "POST", body: { message: `Publish from Studio: ${p.title || s.name}`, tree: t.sha, parents: [head] } });
       await gh(c, `/git/refs/heads/${encodeURIComponent(c.branch)}`, { method: "PATCH", body: { sha: cm.sha } });
       p.series = s.id; p.newSeries = "";
-      return `https://${c.owner.toLowerCase()}.github.io/${c.repo}/#/series/${s.id}`;
+      return `https://${c.owner.toLowerCase()}.github.io/${c.repo}/#/p/${s.id}`;
     } catch (e) { if ((e as { status?: number }).status === 422 && attempt === 0) continue; throw e; }
   }
   throw new Error("The website changed while publishing; try again.");
