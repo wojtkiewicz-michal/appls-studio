@@ -249,18 +249,34 @@ export function reel(tpl: ReelId, srcs: Src[], paper: Paper, info: Info): Reel {
   } };
 }
 
-/** Records a reel to MP4 (H.264) in real time. Chrome and Edge on the PC and Safari on the iPad can; Firefox cannot. */
-export async function recordReel(r: Reel, onProgress: (m: string) => void): Promise<Blob> {
-  const types = ["video/mp4;codecs=avc1.640028", "video/mp4;codecs=avc1.4d0028", "video/mp4;codecs=avc1", "video/mp4"];
+/** Records a reel to MP4 (H.264, with AAC sound when one is given) in real time. Chrome and Edge on the PC and Safari on the iPad can; Firefox cannot. */
+export async function recordReel(r: Reel, onProgress: (m: string) => void, sound?: Blob): Promise<Blob> {
+  const types = sound
+    ? ["video/mp4;codecs=avc1.640028,mp4a.40.2", "video/mp4;codecs=avc1.4d0028,mp4a.40.2", "video/mp4;codecs=avc1,mp4a.40.2", "video/mp4"]
+    : ["video/mp4;codecs=avc1.640028", "video/mp4;codecs=avc1.4d0028", "video/mp4;codecs=avc1", "video/mp4"];
   const mt = typeof MediaRecorder !== "undefined" ? types.find((t) => MediaRecorder.isTypeSupported(t)) : undefined;
   if (!mt) throw new Error("This browser cannot record MP4 video. Make reels in Chrome or Edge on the PC, or Safari on the iPad.");
+  // Instagram takes AAC sound only; a browser that cannot say it records AAC would send Opus, which Instagram refuses
+  if (sound && !/mp4a/.test(mt)) throw new Error("This browser cannot record sound in a form Instagram accepts (AAC). Make reels with sound in Chrome or Edge on the PC, or Safari on the iPad.");
   await fontsReady();
   const W = 1080, H = 1920, cv = document.createElement("canvas"); cv.width = W; cv.height = H;
   const x = cv.getContext("2d")!; r.draw(x, 0, W, H);
-  const stream = cv.captureStream(30); const rec = new MediaRecorder(stream, { mimeType: mt, videoBitsPerSecond: 16_000_000 });
+  const stream = cv.captureStream(30), tracks: MediaStreamTrack[] = [...stream.getVideoTracks()];
+  // your own sound: played into the recording, looped if shorter than the reel, faded out at the end
+  let ac: AudioContext | undefined, src: AudioBufferSourceNode | undefined, gain: GainNode | undefined;
+  if (sound) {
+    ac = new AudioContext();
+    let buf: AudioBuffer;
+    try { buf = await ac.decodeAudioData(await sound.arrayBuffer()); } catch { await ac.close(); throw new Error("Could not read that sound. Use a WAV, MP3, M4A or a video with sound."); }
+    const dest = ac.createMediaStreamDestination(); gain = ac.createGain(); src = ac.createBufferSource();
+    src.buffer = buf; src.loop = buf.duration < r.dur; src.connect(gain).connect(dest);
+    tracks.push(...dest.stream.getAudioTracks());
+  }
+  const rec = new MediaRecorder(new MediaStream(tracks), { mimeType: mt, videoBitsPerSecond: 16_000_000, audioBitsPerSecond: 192_000 });
   const chunks: Blob[] = []; rec.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
   const stopped = new Promise<void>((res) => { rec.onstop = () => res(); });
   rec.start(500);
+  if (ac && src && gain) { await ac.resume(); const t0 = ac.currentTime; src.start(t0); gain.gain.setValueAtTime(1, t0 + Math.max(0, r.dur - 1.2)); gain.gain.linearRampToValueAtTime(0, t0 + r.dur); }
   const t0 = performance.now();
   await new Promise<void>((res) => {
     const step = () => {
@@ -271,7 +287,8 @@ export async function recordReel(r: Reel, onProgress: (m: string) => void): Prom
     };
     requestAnimationFrame(step);
   });
-  rec.stop(); await stopped; stream.getTracks().forEach((tr) => tr.stop());
+  rec.stop(); await stopped; stream.getTracks().forEach((tr) => tr.stop()); tracks.forEach((tr) => tr.stop());
+  if (src) { try { src.stop(); } catch {} } if (ac) await ac.close();
   return new Blob(chunks, { type: "video/mp4" });
 }
 

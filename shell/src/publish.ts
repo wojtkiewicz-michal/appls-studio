@@ -12,7 +12,8 @@ import { esc, blobUrl, saver, pickFile, fmtDate, guarded, type ModCtx } from "./
 export interface Post extends Rec {
   title: string; caption: string; media: string[]; fit: "pad" | "crop";
   web: boolean; series: string; newSeries: string; ig: string[];
-  history: { at: number; target: string; ok: boolean; url?: string; note?: string }[]; kind?: "feed" | "reel";
+  history: { at: number; target: string; ok: boolean; url?: string; note?: string; sid?: string }[]; kind?: "feed" | "reel";
+  when?: "now" | "later"; at?: number; sound?: string; igAudio?: { id: string; title: string; volume: number; videoVolume: number } | null;
   tpl?: IG.CarouselId; rtpl?: IG.ReelId; ratio?: IG.Ratio; paper?: IG.Paper; seed?: number; hook?: string;
 }
 export interface Media extends Rec { post: string; name: string; w: number; h: number; art?: string; video?: { key: string; uploaded: boolean; size: number } }
@@ -110,6 +111,7 @@ async function checkPublicLink() {
 }
 // Instagram settings with their defaults.
 const igSet = (p: Post) => ({ kind: p.kind || "feed", tpl: p.tpl || (p.fit === "crop" ? "bleed" : "plate") as IG.CarouselId, rtpl: p.rtpl || "pan" as IG.ReelId, ratio: p.ratio || "4:5" as IG.Ratio, paper: p.paper || "white" as IG.Paper });
+const ymd = (t: number) => { const d = new Date(t); return `${String(d.getFullYear()).slice(2)}/${String(d.getMonth() + 1).padStart(2, "0")}/${String(d.getDate()).padStart(2, "0")}`; };
 function factsOf(p: Post, arts: (Artwork | undefined)[], slides: number): IG.Facts {
   const a = arts.find(Boolean), e = a?.edition;
   const v = arts.map((x) => +((x?.title || "").match(/\bv(\d{2,4})\b/i)?.[1] || 0)).reduce((m, n) => Math.max(m, n), 0);
@@ -151,7 +153,9 @@ async function igItems(p: Post, pics: Media[], arts: (Artwork | undefined)[], lo
   const f = factsOf(p, arts, 0), info = infoOf(f);
   if (S.kind === "reel") {
     if (!srcs.some((s) => !s.video)) throw new Error("This reel template is made from pictures. For a video, use “As exported”.");
-    const blob = await IG.recordReel(IG.reel(S.rtpl, srcs, S.paper, info), log);
+    let sound: Blob | undefined;
+    if (p.sound) { const sa = await gallery.get(p.sound); const f = sa ? await fullFile(sa) : null; if (!f) throw new Error("The chosen sound is not on this device or in storage yet. Sync, or choose another."); sound = f; }
+    const blob = await IG.recordReel(IG.reel(S.rtpl, srcs, S.paper, info), log, sound);
     const first = arts.find(Boolean);
     const art = await addToGallery({ blob, name: `${(f.title || "studio").replace(/[^\w -]+/g, "").trim() || "studio"} reel.mp4`, project: first?.project || "Unsorted", projectId: first?.projectId, title: `${f.title} reel`, source: "upload", type: "video/mp4" });
     log("Reel saved to the Gallery. Uploading it…"); await uploadPending();
@@ -173,7 +177,7 @@ async function igItems(p: Post, pics: Media[], arts: (Artwork | undefined)[], lo
 async function toInstagram(p: Post, pics: Media[], arts: (Artwork | undefined)[], account: { id: string; username: string }, log: (m: string) => void, made?: { items: ({ image: string } | { video: string })[]; kind: "feed" | "reel" }): Promise<{ url: string; made: { items: ({ image: string } | { video: string })[]; kind: "feed" | "reel" } }> {
   log(`@${account.username}: preparing…`);
   const m = made || await igItems(p, pics, arts, log);
-  const prep = await worker<{ container: string; keys: string[] }>("ig/prepare", { method: "POST", body: { account: account.id, caption: p.caption, items: m.items, kind: m.kind } });
+  const prep = await worker<{ container: string; keys: string[] }>("ig/prepare", { method: "POST", body: { account: account.id, caption: p.caption, items: m.items, kind: m.kind, audio: m.kind === "reel" ? p.igAudio || undefined : undefined } });
   for (let i = 0; i < 100; i++) {
     const st = await worker<{ status: string; detail: string }>(`ig/status?account=${encodeURIComponent(account.id)}&container=${encodeURIComponent(prep.container)}`);
     if (st.status === "FINISHED") break;
@@ -188,7 +192,21 @@ async function toInstagram(p: Post, pics: Media[], arts: (Artwork | undefined)[]
 export function mountPublish(host: HTMLElement, ctx: ModCtx) {
   let list: Post[] = [], pics: Media[] = [], arts: (Artwork | undefined)[] = [], open: string | null = sessionStorage.getItem("studio.pub.open");
   let slide = 0, prevSrcs: IG.Src[] | null = null, prevKey = "", grid: Blob[] = [];
-  let series: Series[] | null = null, accounts: { id: string; username: string; expires: number }[] | null = null, accErr = "", siteErr = "";
+  let soundArts: Artwork[] = [], sched: { id: string; account: string; kind: string; title: string; caption: string; at: number; status: string; note: string; permalink: string; post: string }[] = [];
+  let audioOpen = false, audioRes: { id: string; title: string; artist: string; ms: number; preview: string }[] | null = null, audioErr = "";
+  // scheduled posts live in the Worker; posts that went out since are marked published here
+  async function loadSched() {
+    if (!boardConn()) return;
+    try { sched = (await worker<{ posts: typeof sched }>("ig/schedule")).posts || []; } catch { return; }
+    for (const r of sched) {
+      if (r.status !== "published" && r.status !== "failed") continue;
+      const q = list.find((x) => x.id === r.post); const h = q?.history.find((y) => y.sid === r.id); if (!q || !h) continue;
+      h.sid = undefined; h.ok = r.status === "published"; h.url = r.permalink || undefined; h.note = r.status === "published" ? "Published on schedule" : r.note; h.at = r.at;
+      await posts.save(q); ctx.changed();
+    }
+    if (!open) draw();
+  }
+  let series: Series[] | null = null, accounts: { id: string; username: string; expires: number; host?: string }[] | null = null, accErr = "", siteErr = "";
   let picker: "" | "gallery" = "", pickItems: { id: string; label: string; src: string; get: () => Promise<Blob> }[] = [];
   let busy = "", working = false;
   const save = saver<Post>((r) => posts.save(r), ctx.changed);
@@ -208,13 +226,15 @@ export function mountPublish(host: HTMLElement, ctx: ModCtx) {
       }
     }
     const ids = new Set(p?.media.map((m) => m.slice(2)) || []);
-    grid = (await gallery.list()).filter((a) => a.blob && !ids.has(a.id)).sort((a, b) => b.created - a.created).slice(0, 5).map((a) => a.blob!);
+    const allArt = await gallery.list();
+    grid = allArt.filter((a) => a.blob && !ids.has(a.id)).sort((a, b) => b.created - a.created).slice(0, 5).map((a) => a.blob!);
+    soundArts = allArt.filter((a) => a.kind === "sound" || a.kind === "video").sort((a, b) => b.created - a.created);
     draw();
   }
   async function loadTargets() {
     const c = webCfg();
     if (c) { try { const ref = await gh<{ object: { sha: string } }>(c, `/git/ref/heads/${encodeURIComponent(c.branch)}`); series = (await readSite(c, ref.object.sha)).series; siteErr = ""; } catch (e) { siteErr = (e as Error).message; series = null; } }
-    if (boardConn()) { try { accounts = (await worker<{ accounts: { id: string; username: string; expires: number }[] }>("ig/accounts")).accounts; accErr = ""; } catch (e) { accErr = (e as Error).message; accounts = null; } }
+    if (boardConn()) { try { accounts = (await worker<{ accounts: { id: string; username: string; expires: number; host?: string }[] }>("ig/accounts")).accounts; loadSched(); accErr = ""; } catch (e) { accErr = (e as Error).message; accounts = null; } }
     draw();
   }
   const caption = (p: Post) => { const tags = (p.caption.match(/#[\p{L}\p{N}_]+/gu) || []).length; return `${p.caption.length} / 2200 characters, ${tags} / 5 hashtags${tags > 5 ? " (Instagram refuses more than 5)" : ""}`; };
@@ -241,12 +261,12 @@ export function mountPublish(host: HTMLElement, ctx: ModCtx) {
   function drawNow() {
     const p = cur();
     if (!p) {
-      const done = (x: Post) => x.history.some((h) => h.ok);
+      const done = (x: Post) => x.history.some((h) => h.ok && !h.sid);
       const when = (x: Post) => x.history[x.history.length - 1]?.at || x.updated || x.created;
-      const drafts = list.filter((x) => !done(x)).sort((a, b) => (b.updated || b.created) - (a.updated || a.created));
+      const waiting = (x: Post) => x.history.some((h) => h.sid);
+      const drafts = list.filter((x) => !done(x) && !waiting(x)).sort((a, b) => (b.updated || b.created) - (a.updated || a.created));
       const pub = list.filter(done).sort((a, b) => when(b) - when(a));
       const name = (x: Post) => esc(x.title || x.caption.split("\n")[0].slice(0, 60) || "Untitled post");
-      const ymd = (t: number) => { const d = new Date(t); return `${String(d.getFullYear()).slice(2)}/${String(d.getMonth() + 1).padStart(2, "0")}/${String(d.getDate()).padStart(2, "0")}`; };
       const dated = (x: Post, t: number) => `<span class="nm"><span class="m muted pub-d">${ymd(t)}</span>${name(x)}</span>`;
       const n = (x: Post) => `${x.media.length} ${x.media.length === 1 ? "work" : "works"}`;
       const where = (x: Post) => [...new Set(x.history.filter((h) => h.ok).map((h) => h.target === "web" ? "website" : "Instagram"))].join(", ");
@@ -255,6 +275,8 @@ export function mountPublish(host: HTMLElement, ctx: ModCtx) {
       const pubRows = shownPub.map((x) => { const link = [...x.history].reverse().find((h) => h.ok && h.url)?.url; return `<div class="pub-row2 done"><button class="pub-open" data-x="open" data-id="${esc(x.id)}">${dated(x, when(x))}<span class="m muted">${esc(where(x))}</span></button>${link ? `<a class="btn small" href="${esc(link)}" target="_blank" rel="noopener">View</a>` : ""}<button class="btn small" data-x="del-row" data-id="${esc(x.id)}" aria-label="Remove ${name(x)} from the list">Remove</button></div>`; }).join("");
       host.innerHTML = `<section class="pn work span12"><div class="head"><span class="c">P.01</span><span class="t">Posts</span><span class="r m">${drafts.length} ${drafts.length === 1 ? "draft" : "drafts"}</span></div>
         <div class="body"><div class="row"><button class="btn primary" data-x="new">New post</button>${drafts.length > 1 ? '<button class="btn small" data-x="del-drafts">Delete all drafts</button>' : ""}</div>
+        ${(() => { const up = sched.filter((r) => r.status === "scheduled" || r.status === "working" || (r.status === "failed" && Date.now() - r.at < 7 * 864e5)).sort((a, b) => a.at - b.at); if (!up.length) return ""; const acc = (id: string) => accounts?.find((a) => a.id === id)?.username || "account"; const when = (t: number) => { const d = new Date(t); return `${ymd(t)} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`; };
+          return `<div class="pub-fold"><span class="m">Scheduled for Instagram</span></div><div class="pub-list">${up.map((r) => `<div class="pub-row2"><span class="pub-open" style="cursor:default"><span class="nm"><span class="m muted pub-d">${when(r.at)}</span>${esc(r.title || r.caption.split("\n")[0].slice(0, 60) || "Untitled post")}</span><span class="m muted">@${esc(acc(r.account))}, ${r.kind === "reel" ? "reel" : "post"}${r.status === "working" ? ", going out now" : r.status === "failed" ? `, failed: ${esc(r.note)}` : ""}</span></span>${r.status === "scheduled" ? `<button class="btn small" data-x="sched-del" data-id="${esc(r.id)}">Cancel</button>` : ""}</div>`).join("")}</div>`; })()}
         ${drafts.length ? `<div class="pub-list">${draftRows}</div>` : '<p class="t muted" style="margin:4px 0 0">No drafts. Select works in Artworks and choose Publish, or start a new post.</p>'}
         ${pub.length ? `<div class="pub-fold"><button class="btn small" data-x="pubfold" aria-expanded="${showPub}">${showPub ? "Hide published" : `Published (${pub.length})`}</button></div>
         ${showPub ? `<div class="pub-list">${pubRows}</div>${pub.length > 8 ? `<div class="row"><button class="btn small" data-x="puball">${pubAll ? "Show the latest 8" : `Show all ${pub.length}`}</button><button class="btn small" data-x="pubclear">Remove published older than 30 days</button></div>` : ""}<p class="t muted" style="margin:6px 0 0">Removing a post here only clears it from Studio; what is on Instagram and the website stays.</p>` : ""}` : ""}
@@ -262,7 +284,7 @@ export function mountPublish(host: HTMLElement, ctx: ModCtx) {
       return;
     }
     const canShare = !!navigator.canShare;
-    host.innerHTML = `<section class="pn work span12"><div class="head"><span class="c">P.02</span><span class="t">${esc(p.title || "New post")}</span><span class="r m">${p.history.some((h) => h.ok) ? "Published" : "Draft"}</span></div>
+    host.innerHTML = `<section class="pn work span12"><div class="head"><span class="c">P.02</span><span class="t">${esc(p.title || "New post")}</span><span class="r m">${p.history.some((h) => h.ok && !h.sid) ? "Published" : p.history.some((h) => h.sid) ? "Scheduled" : "Draft"}</span></div>
       <div class="body"><div class="row"><button class="btn" data-x="back">← All posts</button><button class="btn danger" data-x="del">Delete post</button></div>
       <div class="m muted">Pictures (up to 10; Instagram shows them in this order)</div>
       <div class="pub-pics">${pics.map((m, i) => `<div class="pub-pic"><img src="${blobUrl(m.blob)}" alt=""><div class="row"><button class="btn small" data-x="left" data-i="${i}" aria-label="Move left" ${i ? "" : "disabled"}>←</button><button class="btn small" data-x="right" data-i="${i}" aria-label="Move right" ${i < pics.length - 1 ? "" : "disabled"}>→</button><button class="btn small" data-x="rm" data-i="${i}" aria-label="Remove">×</button></div><span class="m muted">${m.w}×${m.h}${m.video ? " · video" : (m.w / m.h < 0.8 || m.w / m.h > 1.91) ? " · outside Instagram's shape" : ""}</span></div>`).join("")}</div>
@@ -279,8 +301,8 @@ export function mountPublish(host: HTMLElement, ctx: ModCtx) {
       </div>
       </div>
       ${igSection(p)}
-      <div class="row"><button class="btn primary" data-x="go" ${working || !pics.length ? "disabled" : ""}>Publish to selected</button>${canShare ? `<button class="btn" data-x="share" ${pics.length ? "" : "disabled"}>Share…</button>` : ""}<span class="m" data-busy>${esc(busy)}</span></div>
-      ${p.history.length ? `<div class="pub-hist">${p.history.slice().reverse().map((h) => `<div class="row"><span class="m muted">${esc(new Date(h.at).toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" }))}</span><span>${esc(h.target)}</span><span class="m ${h.ok ? "" : "warn"}">${h.ok ? "Published" : "Failed"}</span>${h.url ? `<a href="${esc(h.url)}" target="_blank" rel="noopener">Open ↗</a>` : ""}${h.note ? `<span class="m muted">${esc(h.note)}</span>` : ""}</div>`).join("")}</div>` : ""}
+      <div class="row"><button class="btn primary" data-x="go" ${working || !pics.length ? "disabled" : ""}>${p.when === "later" && p.ig.length ? "Schedule" : "Publish to selected"}</button>${canShare ? `<button class="btn" data-x="share" ${pics.length ? "" : "disabled"}>Share…</button>` : ""}<span class="m" data-busy>${esc(busy)}</span></div>
+      ${p.history.length ? `<div class="pub-hist">${p.history.slice().reverse().map((h) => `<div class="row"><span class="m muted">${esc(new Date(h.at).toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" }))}</span><span>${esc(h.target)}</span><span class="m ${h.ok ? "" : "warn"}">${h.sid ? "Scheduled" : h.ok ? "Published" : "Failed"}</span>${h.url ? `<a href="${esc(h.url)}" target="_blank" rel="noopener">Open ↗</a>` : ""}${h.note ? `<span class="m muted">${esc(h.note)}</span>` : ""}</div>`).join("")}</div>` : ""}
       </div></section>${connections()}`;
     paintIg();
   }
@@ -304,6 +326,9 @@ export function mountPublish(host: HTMLElement, ctx: ModCtx) {
         <div class="ig-row"><span class="m">Template</span><div class="ig-chips">${list.map((t) => `<button class="ig-chip" data-x="igtpl" data-v="${t.id}" aria-pressed="${curT === t.id}">${esc(t.name)}</button>`).join("")}</div></div>
         <p class="t ig-note">${esc(note)}</p>
         ${reelOn ? `<p class="t ig-note">Reels are 1080 × 1920. Made in your browser in real time, saved to the Gallery, then posted. Instagram adds music only in its app.</p>` : `<div class="ig-row"><span class="m">Shape</span>${seg("igratio", S.ratio, [["4:5", "4:5 tall"], ["1:1", "1:1"], ["1.91:1", "1.91:1 wide"]])}</div>`}
+        ${reelOn ? soundBlock(p, S.rtpl) : ""}
+        <div class="ig-row"><span class="m">When</span>${seg("igwhen", p.when || "now", [["now", "Post now"], ["later", "Schedule"]])}${p.when === "later" ? `<input type="datetime-local" data-x="igat" value="${esc(localDT(p.at || nextHour()))}" aria-label="Date and time">` : ""}</div>
+        ${p.when === "later" ? '<p class="t ig-note">Your board Worker posts it at that time, with Studio closed. The website, if ticked, still gets it now.</p>' : ""}
         <div class="ig-row"><span class="m">Sheet</span>${seg("igpaper", S.paper, [["white", "White"], ["warm", "Warm"], ["black", "Black"]])}</div>
         <div class="ig-words">
           <div class="ig-row"><span class="m">Hook</span><button class="btn small" data-x="shuffle">Other ideas</button></div>
@@ -321,6 +346,24 @@ export function mountPublish(host: HTMLElement, ctx: ModCtx) {
       </div>
     </div>`;
   }
+  function soundBlock(p: Post, rtpl: IG.ReelId) {
+    const own = rtpl === "asis"
+      ? '<div class="ig-row"><span class="m">Sound</span><span class="t">Your video\'s own sound, as exported.</span></div>'
+      : `<div class="ig-row"><span class="m">Sound</span><select data-x="igsound" aria-label="Sound for the reel"><option value="">Silent</option>${soundArts.map((a) => `<option value="${esc(a.id)}" ${p.sound === a.id ? "selected" : ""}>${esc(a.title)}${a.kind === "video" ? " (sound of the video)" : ""}</option>`).join("")}</select></div>${soundArts.length ? "" : '<p class="t ig-note">Add a sound file (WAV, MP3, M4A) to the Gallery to use it here.</p>'}`;
+    const fb = accounts?.filter((a) => p.ig.includes(a.id) && a.host === "facebook") || [];
+    const a = p.igAudio;
+    const lib = a
+      ? `<div class="ig-row"><span class="m">Instagram sound</span><span class="t">${esc(a.title)}</span><button class="btn small" data-x="igaudio-off">Remove</button></div>
+         <div class="ig-row"><span class="m">Its level</span><input type="range" min="0" max="100" step="5" value="${a.volume}" data-x="igvol" aria-label="Instagram sound level"><span class="m">${a.volume}</span></div>
+         <div class="ig-row"><span class="m">Your sound</span><input type="range" min="0" max="100" step="5" value="${a.videoVolume}" data-x="igvvol" aria-label="Your sound level"><span class="m">${a.videoVolume}</span></div>`
+      : !fb.length ? "" : !audioOpen ? '<div class="ig-row"><span class="m"></span><button class="btn small" data-x="igaudio-open">Add an Instagram sound (optional)</button></div>'
+      : `<div class="ig-row"><span class="m">Instagram sound</span><input type="search" data-x="igq" placeholder="ambient piano" aria-label="Search Instagram sounds"><button class="btn small" data-x="igaudio-find">Search</button><button class="btn small" data-x="igaudio-close">Close</button></div>
+         ${audioErr ? `<p class="t warn">${esc(audioErr)}</p>` : ""}
+         ${audioRes ? (audioRes.length ? `<div class="ig-sounds">${audioRes.map((r, i) => `<div class="ig-snd"><span class="t">${esc(r.title)}${r.artist ? `, ${esc(r.artist)}` : ""}</span>${r.preview ? `<audio controls preload="none" src="${esc(r.preview)}"></audio>` : ""}<button class="btn small" data-x="igaudio-use" data-i="${i}">Use</button></div>`).join("")}</div>` : '<p class="t muted">No sounds found.</p>') : ""}`;
+    return own + lib;
+  }
+  const nextHour = () => { const d = new Date(Date.now() + 3600e3); d.setMinutes(0, 0, 0); return d.getTime(); };
+  const localDT = (t: number) => { const d = new Date(t - new Date(t).getTimezoneOffset() * 60e3); return d.toISOString().slice(0, 16); };
   async function paintIg() {
     const p = cur(); if (!p) return;
     const msg = host.querySelector<HTMLElement>('[data-ig="msg"]'); const S = igSet(p);
@@ -395,6 +438,18 @@ export function mountPublish(host: HTMLElement, ctx: ModCtx) {
     else if (x === "igtpl" && p) { if (igSet(p).kind === "reel") p.rtpl = b.dataset.v as IG.ReelId; else p.tpl = b.dataset.v as IG.CarouselId; slide = 0; save(p.id, cur); draw(); }
     else if (x === "igratio" && p) { p.ratio = b.dataset.v as IG.Ratio; save(p.id, cur); draw(); }
     else if (x === "igpaper" && p) { p.paper = b.dataset.v as IG.Paper; save(p.id, cur); draw(); }
+    else if (x === "igwhen" && p) { p.when = b.dataset.v as Post["when"]; if (p.when === "later" && !p.at) p.at = nextHour(); save(p.id, cur); draw(); }
+    else if (x === "igaudio-open") { audioOpen = true; draw(); }
+    else if (x === "igaudio-close") { audioOpen = false; audioRes = null; audioErr = ""; draw(); }
+    else if (x === "igaudio-off" && p) { p.igAudio = null; save(p.id, cur); draw(); }
+    else if (x === "igaudio-find" && p) {
+      const acc = accounts?.find((a) => p.ig.includes(a.id) && a.host === "facebook"); if (!acc) return;
+      const q = (host.querySelector('[data-x="igq"]') as HTMLInputElement | null)?.value || "";
+      try { audioRes = (await worker<{ audio: NonNullable<typeof audioRes> }>(`ig/audio?account=${encodeURIComponent(acc.id)}&q=${encodeURIComponent(q)}`)).audio; audioErr = ""; } catch (e) { audioErr = (e as Error).message; audioRes = null; }
+      draw();
+    }
+    else if (x === "igaudio-use" && p && audioRes) { const r = audioRes[+b.dataset.i!]; p.igAudio = { id: r.id, title: [r.title, r.artist].filter(Boolean).join(", "), volume: 60, videoVolume: 100 }; audioOpen = false; save(p.id, cur); draw(); }
+    else if (x === "sched-del") { if (!confirm("Cancel this scheduled post? Nothing will go out.")) return; try { await worker(`ig/schedule/${b.dataset.id}`, { method: "DELETE" }); for (const q of list) { const h = q.history.findIndex((y) => y.sid === b.dataset.id); if (h >= 0) { q.history.splice(h, 1); await posts.save(q); } } ctx.toast("Cancelled."); } catch (e) { ctx.toast((e as Error).message); } await load(); loadSched(); }
     else if (x === "igslide" && p) { slide += +b.dataset.v!; paintIg(); }
     else if (x === "shuffle" && p) { p.seed = (p.seed || 1) + 1; save(p.id, cur); draw(); }
     else if (x === "hook" && p) {
@@ -430,6 +485,14 @@ export function mountPublish(host: HTMLElement, ctx: ModCtx) {
         try {
           let url: string;
           if (t === "web") url = await toWebsite(p, pics, setBusy);
+          else if (p.when === "later") {
+            const at = p.at || nextHour(); if (at < Date.now() + 60e3) throw new Error("Choose a time at least a minute from now.");
+            made = made || await igItems(p, pics, arts, setBusy);
+            setBusy(`${name}: handing it to your Worker…`);
+            const r = await worker<{ id: string }>("ig/schedule", { method: "POST", body: { account: t, caption: p.caption, items: made.items, kind: made.kind, at, audio: made.kind === "reel" ? p.igAudio || undefined : undefined, post: p.id, title: p.title } });
+            p.history.push({ at, target: name, ok: true, sid: r.id, note: `Scheduled for ${new Date(at).toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" })}` });
+            await posts.save(p); ctx.changed(); continue;
+          }
           else { const r = await toInstagram(p, pics, arts, accounts!.find((a) => a.id === t)!, setBusy, made); url = r.url; made = r.made; }
           p.history.push({ at: Date.now(), target: name, ok: true, url, note: t === "web" ? "Live in about a minute" : "" });
           for (const m of pics) if (m.art) { const a = await gallery.get(m.art); if (a) { a.history.push({ at: Date.now(), target: name, ok: true, url }); await gallery.save(a); } }
@@ -439,7 +502,8 @@ export function mountPublish(host: HTMLElement, ctx: ModCtx) {
       }
       working = false; setBusy("");
       const bad = p.history.slice(-targets.length).filter((h) => !h.ok);
-      ctx.toast(bad.length ? `${targets.length - bad.length} of ${targets.length} published. ${bad[0].target}: ${bad[0].note}` : "Published.", 9000);
+      ctx.toast(bad.length ? `${targets.length - bad.length} of ${targets.length} done. ${bad[0].target}: ${bad[0].note}` : p.when === "later" && p.ig.length ? "Scheduled." : "Published.", 9000);
+      loadSched();
       if (p.web) series = null; await load(); if (p.web) loadTargets();
     }
     else if (x === "web-off") { if (confirm("Remove the website token from this device? This also signs out the website's /admin portal here.")) { localStorage.removeItem("portal-v1"); series = null; draw(); } }
@@ -466,6 +530,9 @@ export function mountPublish(host: HTMLElement, ctx: ModCtx) {
       if (t.dataset.f === "caption") host.querySelector("[data-count]")!.textContent = caption(p);
       if (t.dataset.f === "series" && ev.type === "change") draw();
     } else if (t.dataset.t === "web" && ev.type === "change") { p.web = t.checked; save(p.id, cur); }
+    else if (t.dataset.x === "igat" && ev.type === "change") { const v = new Date(t.value).getTime(); if (v) { p.at = v; save(p.id, cur); } }
+    else if (t.dataset.x === "igsound" && ev.type === "change") { p.sound = t.value || undefined; save(p.id, cur); }
+    else if ((t.dataset.x === "igvol" || t.dataset.x === "igvvol") && p.igAudio) { if (t.dataset.x === "igvol") p.igAudio.volume = +t.value; else p.igAudio.videoVolume = +t.value; (t.nextElementSibling as HTMLElement).textContent = t.value; save(p.id, cur); }
     else if (t.dataset.ig && ev.type === "change") { p.ig = t.checked ? [...new Set([...p.ig, t.dataset.ig])] : p.ig.filter((id) => id !== t.dataset.ig); save(p.id, cur); }
   };
   host.oninput = onEdit; host.onchange = onEdit;

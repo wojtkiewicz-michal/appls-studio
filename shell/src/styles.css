@@ -352,3 +352,8 @@ textarea{min-height:96px;resize:vertical;line-height:1.5}
 .pub-row2.done .nm{color:var(--muted,#66635C)}
 .pub-fold{display:flex;align-items:center;gap:12px;margin-top:12px;flex-wrap:wrap}
 .pub-d{display:inline-block;min-width:9ch;margin-right:12px;font-variant-numeric:tabular-nums}
+.ig-sounds { display: flex; flex-direction: column; gap: 6px; max-height: 280px; overflow-y: auto; }
+.ig-snd { display: grid; grid-template-columns: minmax(0, 1fr) 220px auto; gap: 10px; align-items: center; border-bottom: 1px solid var(--field); padding: 4px 0; }
+.ig-snd audio { width: 220px; height: 32px; }
+.ig-row select, .ig-row input[type="datetime-local"], .ig-row input[type="search"] { font: inherit; min-height: 36px; border: 1px solid var(--field); background: transparent; color: inherit; padding: 0 8px; }
+.ig-row input[type="range"] { width: 180px; }

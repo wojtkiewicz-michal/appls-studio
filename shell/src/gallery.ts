@@ -100,9 +100,12 @@ export function mountGallery(host: HTMLElement, ctx: ModCtx) {
   const draw = guarded(drawNow);
 
   async function startPost(ids: string[]) {
-    const arts = ids.map((id) => list.find((a) => a.id === id)!).filter(Boolean);
+    const all = ids.map((id) => list.find((a) => a.id === id)!).filter(Boolean);
+    // sound files are not posted themselves: the first one becomes the reel's sound
+    const arts = all.filter((a) => a.kind !== "sound"), snd = all.find((a) => a.kind === "sound");
+    if (!arts.length) { ctx.toast("Pick a picture or a video to post. A sound file goes with a reel made from them."); return; }
     const t = Date.now();
-    const p: Post = { id: newId(), created: t, updated: t, title: arts[0]?.title || "", caption: "", media: arts.map((a) => "a:" + a.id), fit: "pad", web: true, series: "", newSeries: arts[0]?.project.replace(/^\d{6}\s+/, "") || "", ig: [], history: [], kind: arts.length === 1 && arts[0].kind === "video" ? "reel" : "feed" };
+    const p: Post = { id: newId(), created: t, updated: t, title: arts[0]?.title || "", caption: "", media: arts.map((a) => "a:" + a.id), fit: "pad", web: true, series: "", newSeries: arts[0]?.project.replace(/^\d{6}\s+/, "") || "", ig: [], history: [], kind: (arts.length === 1 && arts[0].kind === "video") || snd ? "reel" : "feed", ...(snd ? { sound: snd.id, rtpl: "sequence" as const } : {}) };
     await posts.save(p); sessionStorage.setItem("studio.pub.open", p.id); tab = "posts"; sessionStorage.setItem("studio.gal.tab", tab); selecting = false; sel.clear(); ctx.changed(); draw();
   }
   host.onclick = async (ev) => {

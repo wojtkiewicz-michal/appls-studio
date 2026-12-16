@@ -1,6 +1,8 @@
 // Personal Project Dashboard: Cloudflare Worker
 // Serves the board app, stores board data in D1 (binding: DB) and images in R2 (binding: BUCKET).
-// Paste this whole file into the Worker editor in the Cloudflare dashboard. Build 202612141500.
+// Paste this whole file into the Worker editor in the Cloudflare dashboard. Build 202612191900.
+// 16 Dec 2026: scheduled Instagram posts (table ig_schedule; a Cron Trigger every 5 minutes publishes them), Instagram
+// library sounds for reels (Facebook Login accounts only) and the reel's own sound volume. Needs a Cron Trigger "*/5 * * * *".
 // 13 Dec 2026: APPLS Studio (wojtkiewicz-michal.github.io/appls-studio/board/) may call /api from its own address.
 // Access still guards everything: Studio sends a Cloudflare Access service token with each request.
 // 14 Dec 2026: Instagram publishing for Studio's Publish module. Account tokens are kept in D1 (table ig_accounts) and
@@ -9,7 +11,7 @@
 // 14 Dec 2026: Studio's Gallery keeps full files (images, SVG, MP4 video up to 95 MB) in R2 through /api/assets.
 // Videos for Instagram are not copied: a one-time link /pub/<random>.mp4 points at the Gallery file until published.
 
-const VERSION = '202612141500';
+const VERSION = '202612191900';
 // Instagram fetches post files from the separate public Worker "boards-pub" (no Access). Set a variable PUB_ORIGIN to override.
 const PUB_ORIGIN = 'https://boards-pub.wojtkiewicz-michal.workers.dev';
 // Two kinds of Meta token: Instagram Login (graph.instagram.com, Instagram User token) and Unified Login, which new apps
@@ -182,7 +184,7 @@ async function instagram(req, env, url, p) {
     if (p === 'ig/accounts' && req.method === 'GET') {
       const rows = (await env.DB.prepare('SELECT * FROM ig_accounts ORDER BY username').all()).results || [];
       const out = [];
-      for (const r of rows) { const x = await igRefresh(env, r); out.push({ id: x.id, username: x.username, expires: x.expires }); }
+      for (const r of rows) { const x = await igRefresh(env, r); out.push({ id: x.id, username: x.username, expires: x.expires, host: x.host || 'instagram' }); }
       return json({ accounts: out });
     }
     if (p === 'ig/accounts' && req.method === 'POST') {
@@ -223,35 +225,56 @@ async function instagram(req, env, url, p) {
       const acc = await igAccount(env, b.account);
       const items = (Array.isArray(b.items) ? b.items : (Array.isArray(b.images) ? b.images.map((x) => ({ image: x })) : [])).slice(0, 10);
       if (!items.length) return json({ error: 'Nothing to post.' }, 400);
-      const caption = String(b.caption || '').slice(0, 2200);
-      const origin = (env.PUB_ORIGIN || PUB_ORIGIN).replace(/\/+$/, ''), keys = [], urls = [];
-      await pubSchema(env.DB);
-      for (const it of items) {
-        const tok = crypto.randomUUID().replace(/-/g, '');
-        if (it.video) {
-          if (!ID_RE.test(String(it.video)) || !(await env.BUCKET.head(String(it.video)))) return json({ error: 'The video is not in storage yet. Sync Studio, then try again.' }, 400);
-          await env.DB.prepare('INSERT INTO pub_links (token, asset, created) VALUES (?1, ?2, ?3)').bind(tok, String(it.video), Date.now()).run();
-          keys.push('pub/' + tok + '.mp4'); urls.push({ video: `${origin}/pub/${tok}.mp4` });
-        } else {
-          const key = 'pub/' + tok + '.jpg';
-          await env.BUCKET.put(key, Uint8Array.from(atob(it.image), (c) => c.charCodeAt(0)), { httpMetadata: { contentType: 'image/jpeg' } });
-          keys.push(key); urls.push({ image: `${origin}/${key}` });
-        }
+      const bytes = items.map((it) => (it.video ? { video: String(it.video) } : { bytes: Uint8Array.from(atob(it.image), (c) => c.charCodeAt(0)) }));
+      return json(await igCreate(env, acc, bytes, String(b.caption || ''), b.kind, b.audio));
+    }
+    // scheduled posts: { account, caption, kind, items, at (ms), audio?, post?, title? }; pictures kept in R2 under sched/<id>/
+    if (p === 'ig/schedule' && req.method === 'POST') {
+      if (!env.BUCKET) return json({ error: 'Image storage not connected' }, 503);
+      await schedSchema(env.DB);
+      const b = await req.json();
+      await igAccount(env, b.account);
+      const at = Number(b.at); if (!(at > Date.now() - 60000)) return json({ error: 'Choose a time in the future.' }, 400);
+      const items = (Array.isArray(b.items) ? b.items : []).slice(0, 10); if (!items.length) return json({ error: 'Nothing to post.' }, 400);
+      const id = crypto.randomUUID().replace(/-/g, ''), stored = [];
+      for (const [i, it] of items.entries()) {
+        if (it.video) { if (!ID_RE.test(String(it.video)) || !(await env.BUCKET.head(String(it.video)))) return json({ error: 'The video is not in storage yet. Sync Studio, then try again.' }, 400); stored.push({ video: String(it.video) }); }
+        else { const key = `sched/${id}/${i}.jpg`; await env.BUCKET.put(key, Uint8Array.from(atob(it.image), (c) => c.charCodeAt(0)), { httpMetadata: { contentType: 'image/jpeg' } }); stored.push({ image: key }); }
       }
-      if (b.kind === 'reel') {
-        if (urls.length !== 1 || !urls[0].video) return json({ error: 'A reel is one video.' }, 400);
-        const c = await igPost(`/${IG_V}/${acc.id}/media`, { media_type: 'REELS', video_url: urls[0].video, caption, share_to_feed: 'true', access_token: acc.token }, acc.host);
-        return json({ container: c.id, keys });
+      await env.DB.prepare('INSERT INTO ig_schedule (id, account, kind, caption, items, audio, at, status, post, title, created, updated) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)')
+        .bind(id, String(b.account), b.kind === 'reel' ? 'reel' : 'feed', String(b.caption || '').slice(0, 2200), JSON.stringify(stored), b.audio ? JSON.stringify(b.audio) : '', at, 'scheduled', String(b.post || ''), String(b.title || '').slice(0, 200), Date.now()).run();
+      return json({ ok: true, id });
+    }
+    if (p === 'ig/schedule' && req.method === 'GET') {
+      await schedSchema(env.DB);
+      const rows = (await env.DB.prepare('SELECT id, account, kind, title, caption, at, status, note, permalink, post FROM ig_schedule ORDER BY at DESC LIMIT 100').all()).results || [];
+      return json({ posts: rows });
+    }
+    if (p.startsWith('ig/schedule/') && (req.method === 'DELETE' || req.method === 'POST')) {
+      await schedSchema(env.DB);
+      const id = p.slice(12).replace(/[^a-f0-9]/g, '');
+      const row = await env.DB.prepare('SELECT * FROM ig_schedule WHERE id = ?1').bind(id).first();
+      if (!row) return json({ error: 'Not found' }, 404);
+      if (req.method === 'POST') {
+        if (row.status !== 'scheduled') return json({ error: 'It has already started going out.' }, 409);
+        const b = await req.json();
+        const at = b.at !== undefined ? Number(b.at) : row.at, caption = b.caption !== undefined ? String(b.caption).slice(0, 2200) : row.caption;
+        await env.DB.prepare('UPDATE ig_schedule SET at = ?1, caption = ?2, updated = ?3 WHERE id = ?4').bind(at, caption, Date.now(), id).run();
+        return json({ ok: true });
       }
-      if (urls.length === 1) {
-        const one = urls[0].video ? { media_type: 'REELS', video_url: urls[0].video, share_to_feed: 'true' } : { image_url: urls[0].image };
-        const c = await igPost(`/${IG_V}/${acc.id}/media`, { ...one, caption, access_token: acc.token }, acc.host);
-        return json({ container: c.id, keys });
-      }
-      const ids = [];
-      for (const u of urls) ids.push((await igPost(`/${IG_V}/${acc.id}/media`, { ...(u.video ? { media_type: 'VIDEO', video_url: u.video } : { image_url: u.image }), is_carousel_item: 'true', access_token: acc.token }, acc.host)).id);
-      const c = await igPost(`/${IG_V}/${acc.id}/media`, { media_type: 'CAROUSEL', children: ids.join(','), caption, access_token: acc.token }, acc.host);
-      return json({ container: c.id, children: ids, keys });
+      if (row.status === 'working') return json({ error: 'It is going out right now. Check Instagram.' }, 409);
+      await schedClean(env, row); await env.DB.prepare('DELETE FROM ig_schedule WHERE id = ?1').bind(id).run();
+      return json({ ok: true });
+    }
+    if (p === 'ig/tick' && req.method === 'POST') return json(await tick(env));
+    // Instagram's sound library (Facebook Login accounts): ?account=&q=&type=music|original_sound
+    if (p === 'ig/audio' && req.method === 'GET') {
+      const acc = await igAccount(env, url.searchParams.get('account'));
+      if ((acc.host || 'instagram') !== 'facebook') return json({ error: 'Instagram sounds need an account connected through Facebook Login (Unified Login).' }, 400);
+      const params = { audio_type: url.searchParams.get('type') === 'original_sound' ? 'original_sound' : 'music', user_id: acc.id, access_token: acc.token };
+      const q = (url.searchParams.get('q') || '').trim(); if (q) params.search_query = q;
+      const r = await igGet(`/${IG_V}/ig_audio`, params, 'facebook');
+      return json({ audio: (r.audio || r.data || []).slice(0, 25).map((a) => ({ id: String(a.audio_id || a.id), title: a.title || '', artist: a.display_artist || a.ig_username || '', ms: a.duration_in_ms || 0, preview: a.download_url || '' })) });
     }
     // 2. is it ready?
     if (p === 'ig/status' && req.method === 'GET') {
@@ -266,16 +289,115 @@ async function instagram(req, env, url, p) {
       const m = await igPost(`/${IG_V}/${acc.id}/media_publish`, { creation_id: String(b.container), access_token: acc.token }, acc.host);
       let permalink = '';
       try { permalink = (await igGet(`/${IG_V}/` + m.id, { fields: 'permalink', access_token: acc.token }, acc.host)).permalink || ''; } catch {}
-      for (const k of (b.keys || [])) {
-        try {
-          if (/^pub\/[a-f0-9]{32}\.jpg$/.test(k) && env.BUCKET) await env.BUCKET.delete(k);
-          if (/^pub\/[a-f0-9]{32}\.mp4$/.test(k)) await env.DB.prepare('DELETE FROM pub_links WHERE token = ?1').bind(k.slice(4, 36)).run();
-        } catch {}
-      }
+      await igCleanKeys(env, b.keys);
       return json({ ok: true, id: m.id, permalink });
     }
   } catch (e) { return json({ error: String((e && e.message) || e) }, 502); }
   return json({ error: 'Not found' }, 404);
+}
+
+// Makes the containers. items: [{ bytes: Uint8Array } | { video: asset key }]. Returns { container, keys }.
+async function igCreate(env, acc, items, caption, kind, audio) {
+  caption = String(caption || '').slice(0, 2200);
+  const origin = (env.PUB_ORIGIN || PUB_ORIGIN).replace(/\/+$/, ''), keys = [], urls = [];
+  await pubSchema(env.DB);
+  for (const it of items) {
+    const tok = crypto.randomUUID().replace(/-/g, '');
+    if (it.video) {
+      if (!ID_RE.test(String(it.video)) || !(await env.BUCKET.head(String(it.video)))) throw new Error('The video is not in storage yet. Sync Studio, then try again.');
+      await env.DB.prepare('INSERT INTO pub_links (token, asset, created) VALUES (?1, ?2, ?3)').bind(tok, String(it.video), Date.now()).run();
+      keys.push('pub/' + tok + '.mp4'); urls.push({ video: `${origin}/pub/${tok}.mp4` });
+    } else {
+      const key = 'pub/' + tok + '.jpg';
+      await env.BUCKET.put(key, it.bytes, { httpMetadata: { contentType: 'image/jpeg' } });
+      keys.push(key); urls.push({ image: `${origin}/${key}` });
+    }
+  }
+  // an Instagram library sound, and how loud the reel's own sound stays (only Facebook Login accounts)
+  const sound = {};
+  if (audio && audio.id && (acc.host || 'instagram') === 'facebook') {
+    const cfg = { audio_id: String(audio.id), audio_volume: Math.max(0, Math.min(100, Math.round(audio.volume ?? 100))), video_volume: Math.max(0, Math.min(100, Math.round(audio.videoVolume ?? 100))) };
+    sound.audio_configuration = JSON.stringify(cfg);
+  }
+  if (kind === 'reel' || (urls.length === 1 && urls[0].video)) {
+    if (urls.length !== 1 || !urls[0].video) throw new Error('A reel is one video.');
+    const c = await igPost(`/${IG_V}/${acc.id}/media`, { media_type: 'REELS', video_url: urls[0].video, caption, share_to_feed: 'true', ...sound, access_token: acc.token }, acc.host);
+    return { container: c.id, keys };
+  }
+  if (urls.length === 1) {
+    const c = await igPost(`/${IG_V}/${acc.id}/media`, { image_url: urls[0].image, caption, access_token: acc.token }, acc.host);
+    return { container: c.id, keys };
+  }
+  const ids = [];
+  for (const u of urls) ids.push((await igPost(`/${IG_V}/${acc.id}/media`, { ...(u.video ? { media_type: 'VIDEO', video_url: u.video } : { image_url: u.image }), is_carousel_item: 'true', access_token: acc.token }, acc.host)).id);
+  const c = await igPost(`/${IG_V}/${acc.id}/media`, { media_type: 'CAROUSEL', children: ids.join(','), caption, access_token: acc.token }, acc.host);
+  return { container: c.id, keys };
+}
+async function igCleanKeys(env, keys) {
+  for (const k of keys || []) {
+    try {
+      if (/^pub\/[a-f0-9]{32}\.jpg$/.test(k) && env.BUCKET) await env.BUCKET.delete(k);
+      if (/^pub\/[a-f0-9]{32}\.mp4$/.test(k)) await env.DB.prepare('DELETE FROM pub_links WHERE token = ?1').bind(k.slice(4, 36)).run();
+    } catch {}
+  }
+}
+
+// ---------- scheduled posts: the Cron Trigger (every 5 minutes) runs tick()
+let schedReady = false;
+async function schedSchema(db) {
+  if (schedReady) return;
+  await igSchema(db);
+  await db.prepare('CREATE TABLE IF NOT EXISTS ig_schedule (id TEXT PRIMARY KEY, account TEXT NOT NULL, kind TEXT NOT NULL, caption TEXT NOT NULL, items TEXT NOT NULL, audio TEXT, at INTEGER NOT NULL, status TEXT NOT NULL, container TEXT, keys TEXT, note TEXT, permalink TEXT, post TEXT, title TEXT, created INTEGER NOT NULL, updated INTEGER NOT NULL)').run();
+  schedReady = true;
+}
+async function schedClean(env, row) {
+  for (const it of JSON.parse(row.items || '[]')) if (it.image && env.BUCKET) { try { await env.BUCKET.delete(it.image); } catch {} }
+}
+const schedSet = (env, id, f) => env.DB.prepare(`UPDATE ig_schedule SET ${Object.keys(f).map((k, i) => `${k} = ?${i + 1}`).join(', ')}, updated = ?${Object.keys(f).length + 1} WHERE id = ?${Object.keys(f).length + 2}`).bind(...Object.values(f), Date.now(), id).run();
+// One step per run, and never a retry: a post that fails halfway is marked failed, so nothing goes out twice.
+async function tick(env) {
+  if (!env.DB || !env.BUCKET) return { skipped: 'storage not connected' };
+  await schedSchema(env.DB);
+  const done = [];
+  // 1. posts Instagram is still processing
+  const working = (await env.DB.prepare("SELECT * FROM ig_schedule WHERE status = 'working'").all()).results || [];
+  for (const row of working) {
+    try {
+      const acc = await igAccount(env, row.account);
+      const st = await igGet(`/${IG_V}/` + encodeURIComponent(row.container), { fields: 'status_code,status', access_token: acc.token }, acc.host);
+      if (st.status_code === 'FINISHED') {
+        const m = await igPost(`/${IG_V}/${acc.id}/media_publish`, { creation_id: String(row.container), access_token: acc.token }, acc.host);
+        let permalink = ''; try { permalink = (await igGet(`/${IG_V}/` + m.id, { fields: 'permalink', access_token: acc.token }, acc.host)).permalink || ''; } catch {}
+        await schedSet(env, row.id, { status: 'published', permalink, note: '' });
+        await igCleanKeys(env, JSON.parse(row.keys || '[]')); await schedClean(env, row); done.push(row.id + ' published');
+      } else if (st.status_code === 'ERROR' || st.status_code === 'EXPIRED' || Date.now() - row.updated > 3 * 3600000) {
+        await schedSet(env, row.id, { status: 'failed', note: `Instagram could not take it (${st.status || st.status_code || 'took too long'}). Nothing was published.` });
+        await igCleanKeys(env, JSON.parse(row.keys || '[]'));
+      }
+    } catch (e) {
+      await schedSet(env, row.id, { status: 'failed', note: `Stopped while publishing: ${String(e.message || e).slice(0, 300)}. Check Instagram before posting it again.` });
+    }
+  }
+  // 2. the next post that is due (one per run)
+  const row = await env.DB.prepare("SELECT * FROM ig_schedule WHERE status = 'scheduled' AND at <= ?1 ORDER BY at LIMIT 1").bind(Date.now()).first();
+  if (row) {
+    await schedSet(env, row.id, { status: 'working', note: 'Preparing' });
+    try {
+      const acc = await igAccount(env, row.account);
+      const items = [];
+      for (const it of JSON.parse(row.items)) {
+        if (it.video) { items.push({ video: it.video }); continue; }
+        const obj = await env.BUCKET.get(it.image); if (!obj) throw new Error('A picture for this post is missing from storage.');
+        items.push({ bytes: new Uint8Array(await obj.arrayBuffer()) });
+      }
+      const c = await igCreate(env, acc, items, row.caption, row.kind, row.audio ? JSON.parse(row.audio) : null);
+      await schedSet(env, row.id, { container: c.container, keys: JSON.stringify(c.keys), note: 'Instagram is processing' });
+      done.push(row.id + ' started');
+    } catch (e) {
+      await schedSet(env, row.id, { status: 'failed', note: `Could not start: ${String(e.message || e).slice(0, 300)}. Nothing was published.` });
+    }
+  }
+  return { ok: true, done };
 }
 
 async function api(req, env, url) {
@@ -303,6 +425,7 @@ function withCors(req, res) {
 }
 
 export default {
+  async scheduled(evt, env, ctx) { ctx.waitUntil(tick(env)); },
   async fetch(req, env) {
     const url = new URL(req.url);
     const p = url.pathname;
