@@ -277,6 +277,7 @@ function drawPreview() {
   const m = project.sheet.margin;
   ctx.strokeRect(v.ox + m * v.scale, v.oy + m * v.scale, (project.sheet.w - 2 * m) * v.scale, (project.sheet.h - 2 * m) * v.scale);
   ctx.setLineDash([]);
+  drawHandles(ctx, v, dpr);
   scheduleEstimate();
 }
 
@@ -624,11 +625,77 @@ viewEl.addEventListener("wheel", (e) => {
   }
 }, { passive: false });
 
+// ---------------- handles: a pair of sliders "<name> · x" and "<name> · y" in mm can be dragged on the sheet
+interface Handle { name: string; x: ParamDef; y: ParamDef }
+let dragging: { h: Handle; id: number; x: number; y: number; dx: number; dy: number; moved: boolean } | null = null;
+function handles(): Handle[] {
+  if ((project?.track ?? "plot") === "animate") return [];
+  const defs = new Map((lastGood?.params ?? []).map((d) => [d.name, d]));
+  const out: Handle[] = [];
+  for (const d of defs.values()) {
+    if (d.kind !== "number" || d.unit !== "mm" || !d.name.endsWith(" · x")) continue;
+    const name = d.name.slice(0, -4);
+    const y = defs.get(`${name} · y`);
+    if (y?.kind === "number" && y.unit === "mm") out.push({ name, x: d, y });
+  }
+  return out;
+}
+const paramNum = (d: ParamDef) => (project.params[d.name] ?? d.default) as number;
+function drawHandles(ctx: CanvasRenderingContext2D, v: View, dpr: number) {
+  for (const hd of handles()) {
+    const on = dragging?.h.name === hd.name;
+    const x = v.ox + (on ? dragging!.x : paramNum(hd.x)) * v.scale, y = v.oy + (on ? dragging!.y : paramNum(hd.y)) * v.scale;
+    ctx.beginPath();
+    ctx.arc(x, y, 7 * dpr, 0, Math.PI * 2);
+    ctx.fillStyle = on ? "#1c1b19" : "rgba(255,255,255,0.85)";
+    ctx.fill();
+    ctx.lineWidth = 1.5 * dpr;
+    ctx.strokeStyle = "#1c1b19";
+    ctx.stroke();
+    if (on) {
+      ctx.font = `${12 * dpr}px "Inter Tight", sans-serif`;
+      const label = `${hd.name}  ${dragging!.x.toFixed(0)}, ${dragging!.y.toFixed(0)} mm`, w = ctx.measureText(label).width;
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(x + 12 * dpr, y - 10 * dpr, w + 12 * dpr, 20 * dpr);
+      ctx.fillStyle = "#1c1b19";
+      ctx.fillText(label, x + 18 * dpr, y + 4 * dpr);
+    }
+  }
+}
+function handleAt(e: PointerEvent): Handle | null {
+  const r = viewEl.getBoundingClientRect();
+  let best: Handle | null = null, bd = e.pointerType === "mouse" ? 12 : 24;
+  for (const hd of handles()) {
+    const d = Math.hypot(view.ox + paramNum(hd.x) * view.scale - (e.clientX - r.left), view.oy + paramNum(hd.y) * view.scale - (e.clientY - r.top));
+    if (d < bd) { bd = d; best = hd; }
+  }
+  return best;
+}
+const snapTo = (val: number, d: ParamDef) => Math.min(d.max!, Math.max(d.min!, Number((Math.round(val / d.step!) * d.step!).toFixed(4))));
+function dropHandle(keep: boolean) {
+  const d = dragging;
+  dragging = null;
+  if (d && keep && d.moved) {
+    project.params[d.h.x.name] = d.x;
+    project.params[d.h.y.name] = d.y;
+    renderParams();
+    run(); // once, on release: sketches with a simulation take a moment
+    scheduleSave();
+  }
+  requestDraw();
+}
+
 const pointers = new Map<number, { x: number; y: number }>();
 let pinchDist = 0;
 viewEl.addEventListener("pointerdown", (e) => {
   viewEl.setPointerCapture(e.pointerId);
   pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  const grab = pointers.size === 1 ? handleAt(e) : null;
+  if (grab) {
+    const x = paramNum(grab.x), y = paramNum(grab.y);
+    dragging = { h: grab, id: e.pointerId, x, y, dx: x - e.clientX / view.scale, dy: y - e.clientY / view.scale, moved: false };
+    requestDraw();
+  } else if (dragging) dropHandle(false); // a second finger means zoom
   if (pointers.size === 2) {
     const [a, b] = [...pointers.values()];
     pinchDist = Math.hypot(a.x - b.x, a.y - b.y);
@@ -639,6 +706,14 @@ viewEl.addEventListener("pointermove", (e) => {
   if (!prev) return;
   const cur = { x: e.clientX, y: e.clientY };
   pointers.set(e.pointerId, cur);
+  if (dragging) {
+    if (e.pointerId !== dragging.id) return;
+    dragging.x = snapTo(cur.x / view.scale + dragging.dx, dragging.h.x);
+    dragging.y = snapTo(cur.y / view.scale + dragging.dy, dragging.h.y);
+    dragging.moved = true;
+    requestDraw();
+    return;
+  }
   if (pointers.size === 1) {
     view.ox += cur.x - prev.x;
     view.oy += cur.y - prev.y;
@@ -653,6 +728,7 @@ viewEl.addEventListener("pointermove", (e) => {
 });
 const endPointer = (e: PointerEvent) => {
   pointers.delete(e.pointerId);
+  if (dragging?.id === e.pointerId) dropHandle(e.type === "pointerup");
   pinchDist = 0;
 };
 viewEl.addEventListener("pointerup", endPointer);

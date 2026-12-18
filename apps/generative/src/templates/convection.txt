@@ -1,0 +1,899 @@
+// Convection · warm and cold air moving around objects you place, drawn like a CFD plate: colour field, grid of arrows, scale bars
+// The air is simulated (2D, incompressible, buoyant, simplified): warm air rises, cold air sinks, and all of it flows around
+// the objects. The simulation reruns only when something physical changes (2 to 4 s); colours, arrows and scales are quick.
+//
+// OBJECTS, two ways (they can be combined):
+//   1. Sliders, or drag the round handles on the sheet where the app shows them: "Objects · how many", then position, size, rotation and temperature for each one. An object at the same
+//      temperature as the air is neutral: it only blocks the flow.
+//   2. A drawing: add an SVG in Assets (Rhino, Illustrator, or a Board canvas sent "To Generative"). Drawn at the size of
+//      the sheet it lands 1:1. Colour is temperature: red = hot, blue = cold, black or grey = neutral. Closed shapes are
+//      solid, open lines become thin walls.
+// VIEW: 0 colour field with black arrows, 1 coloured arrows only, 2 colour field only.
+// CLIMATE: the colour scale is pinned to the calibration temperature. Warming lifts the air, not the scale, so the same
+//   room slides up the scale and finally off it. A body keeps its own temperature: the warmer the air, the less heat it can
+//   shed, and its plume fades. "Heat trapped" is how much of the heat given off stays in the space.
+//   Record: NASA GISS GISTEMP v4, global annual means 1880 to 2025, shown against the 1880 to 1900 average.
+// MOTION (Animate › Motion): the air keeps moving; "Motion · run through the years" plays the record from 1880 to 2025.
+// The same flow is labelled at any scale (body, room, street, city): an illustration built on physics, not an engineering result.
+import { sketch, param } from 'appls'
+
+type Pt = [number, number]
+type Poly = Pt[]
+interface Obj { polys: Poly[]; temp: number; neutral: boolean; label: string; cx: number; cy: number; open?: Poly }
+interface Fan { poly: Poly; vx: number; vy: number; temp: number; neutral: boolean; label: string; cx: number; cy: number; ang: number; w: number; h: number }
+
+// NASA GISTEMP v4 global annual mean anomaly, 1880 to 2025, hundredths of a degree against 1951 to 1980
+const REC0 = 1880
+const RECORD = [-17, -9, -11, -17, -28, -34, -32, -36, -18, -11, -36, -23, -28, -31, -31, -23, -12, -11, -28, -18, -9, -16, -28, -38, -47, -26, -22, -38, -42, -48, -43, -44, -36, -35, -16, -14, -36, -46, -30, -28, -27, -19, -28, -27, -27, -22, -11, -22, -20, -36, -16, -9, -16, -29, -13, -20, -15, -3, 0, -2, 12, 18, 6, 9, 20, 10, -7, -3, -11, -11, -18, -7, 1, 8, -13, -14, -19, 5, 6, 3, -2, 6, 3, 5, -20, -11, -6, -2, -8, 5, 3, -8, 1, 16, -7, -1, -10, 18, 7, 16, 26, 32, 14, 32, 16, 12, 18, 32, 39, 27, 45, 41, 22, 23, 31, 44, 33, 47, 61, 38, 40, 54, 63, 62, 54, 68, 64, 67, 55, 66, 73, 61, 65, 68, 75, 90, 101, 92, 85, 98, 101, 85, 89, 117, 128, 119]
+const BASE = RECORD.slice(0, 21).reduce((a, b) => a + b, 0) / 21
+const RECORD_C = RECORD.map((v) => (v - BASE) / 100) // °C above the 1880 to 1900 average
+const REC1 = REC0 + RECORD.length - 1
+
+const THEMES: { name: string; c: string[] }[] = [
+  { name: 'Own', c: ['#1d3b8f', '#3fb2d8', '#f4f0df', '#f2a541', '#c22f1f'] },
+  { name: 'CFD rainbow', c: ['#00008f', '#0030ff', '#00a4ff', '#22e6e0', '#7dff7a', '#e4f412', '#ffb000', '#ff4800', '#d80000', '#800000'] },
+  { name: 'Atelier', c: ['#2b2f93', '#3f74c4', '#6ccbe8', '#a9d9b0', '#fff100', '#f7a21b', '#e8481f', '#df1a22'] },
+  { name: 'Cold to warm', c: ['#143d7a', '#4f8fc4', '#b5d3e6', '#f4efe6', '#f3bd9a', '#d9603f', '#8c1526'] },
+  { name: 'Ember', c: ['#e9e4d8', '#f2cf9b', '#ee9a56', '#d85a36', '#9a2a35', '#43193a'] },
+]
+
+const SCALES: { name: string; unit: string; toM: number; def: number; max: number }[] = [
+  { name: 'body', unit: 'cm', toM: 0.01, def: 220, max: 500 },
+  { name: 'room', unit: 'm', toM: 1, def: 3.6, max: 30 },
+  { name: 'street', unit: 'm', toM: 1, def: 60, max: 400 },
+  { name: 'city', unit: 'km', toM: 1000, def: 3, max: 12 },
+]
+
+const DEFAULTS = [ // shape, x, y, w, h (shares of the frame; w and h of its width), rotation, temperature
+  [2, 0.3, 0.765, 0.19, 0, 0, 34],
+  [0, 0.72, 0.965, 0.36, 0.105, 0, 20],
+  [1, 0.72, 0.8, 0.11, 0.11, 0, 45],
+  [0, 0.86, 0.26, 0.2, 0.08, 0, 8],
+  [3, 0.12, 0.9, 0.16, 0.25, 0, 26],
+  [0, 0.5, 0.3, 0.2, 0.02, 20, 20],
+  [4, 0.5, 0.06, 0.12, 0.04, 90, 16],
+  [1, 0.5, 0.5, 0.08, 0.08, 0, 40],
+  [0, 0.2, 0.3, 0.1, 0.1, 45, 10],
+  [0, 0.8, 0.5, 0.02, 0.3, 0, 20],
+  [1, 0.4, 0.2, 0.06, 0.06, 0, 5],
+  [4, 0.06, 0.2, 0.05, 0.1, 0, 14],
+]
+
+export default sketch((s) => {
+  const t0 = Date.now()
+  const B = s.bounds
+  const time = s.time
+
+  // ================================================================ parameters
+  const view = Math.round(param('View · 0 colour + black arrows, 1 coloured arrows only, 2 colour only', 0, { min: 0, max: 2, step: 1 }))
+  const bySpeed = param('View · colour shows air speed (off = temperature)', false)
+  const plan = param('View · seen from above (plan: no gravity, needs wind or a fan)', false)
+
+  const sc = SCALES[Math.round(param('Scale · 0 body, 1 room, 2 street, 3 city', 1, { min: 0, max: 3, step: 1 }))] ?? SCALES[1]
+  const realH = param(`Scale · ${sc.name}: real height of the drawing`, sc.def, { min: sc.max / 100, max: sc.max, step: sc.max / 500, unit: sc.unit })
+
+  const airBase = param('Air · temperature (calibration)', 20, { min: -20, max: 45, step: 0.5, unit: '°C' })
+  const strat = param('Air · warmer at the top by', 2, { min: -10, max: 15, step: 0.1, unit: '°C' })
+  const space = Math.round(param('Air · space: 0 closed room, 1 open left and right, 2 open all round', 0, { min: 0, max: 2, step: 1 }))
+  const wind = param('Air · wind (+ to the right; needs an open space)', 0, { min: -6, max: 6, step: 0.05, unit: 'm/s' })
+  const swirl = param('Air · turbulence', 0.15, { min: 0, max: 1, step: 0.01 })
+  const runFor = param('Air · how long it has been moving (turnovers)', 6, { min: 0.5, max: 30, step: 0.5 })
+  const average = param('Air · steady average (off = one instant, more eddies)', true)
+  const detail = Math.round(param('Air · simulation detail (cells along the long side)', 160, { min: 60, max: 320, step: 10 }))
+
+  const wallTop = param('Edges · ceiling against the air', 0, { min: -20, max: 30, step: 0.5, unit: '°C' })
+  const wallBot = param('Edges · floor against the air', 0, { min: -20, max: 30, step: 0.5, unit: '°C' })
+  const wallL = param('Edges · left wall against the air', -3, { min: -20, max: 30, step: 0.5, unit: '°C' })
+  const wallR = param('Edges · right wall against the air', -3, { min: -20, max: 30, step: 0.5, unit: '°C' })
+
+  const fromRecord = param('Climate · warming from the NASA record (off = set by hand)', true)
+  const year = Math.round(param('Climate · year', REC1, { min: REC0, max: REC1, step: 1 }))
+  const byHand = param('Climate · warming by hand', 3, { min: 0, max: 12, step: 0.1, unit: '°C' })
+  const exaggerate = param('Climate · exaggerate warming (1 = true)', 1, { min: 0, max: 8, step: 0.1 })
+  const trapped = param('Climate · heat trapped (0 = escapes, 1 = none escapes)', 0.5, { min: 0, max: 1, step: 0.01 })
+  const beyond = param('Climate · heat beyond the scale leaves bare paper', false)
+  const stripes = param('Climate · record along the bottom edge', true)
+
+  const motionRate = param('Motion · air speed (1 = about one turnover in 10 s)', 1, { min: 0.1, max: 6, step: 0.1 })
+  const runYears = param('Motion · run through the years', true)
+  const yearsIn = param('Motion · 1880 to 2025 in', 25, { min: 5, max: 120, step: 1, unit: 's' })
+
+  const nObj = Math.round(param('Objects · how many', 4, { min: 0, max: DEFAULTS.length, step: 1 }))
+  const svgName = param('Objects · drawing (SVG from Assets)', '')
+  const svgHot = param('Objects · drawing: pure red is warmer than the air by', 20, { min: 0, max: 80, step: 1, unit: '°C' })
+  const svgCold = param('Objects · drawing: pure blue is colder than the air by', 15, { min: 0, max: 60, step: 1, unit: '°C' })
+  const svgWall = param('Objects · drawing: thickness of open lines', 4, { min: 0.5, max: 40, step: 0.5, unit: 'mm' })
+  const showObj = param('Objects · outlines', true)
+  const showLab = param('Objects · labels', true)
+
+  const themeI = Math.round(param('Colour · 0 own, 1 CFD rainbow, 2 atelier, 3 cold to warm, 4 ember', 1, { min: 0, max: THEMES.length - 1, step: 1 }))
+  const theme = THEMES[themeI] ?? THEMES[1]
+  const ramp = themeI === 0 ? theme.c.map((c, i) => param(`Colour · own ${i + 1}${i === 0 ? ' (coldest)' : i === 4 ? ' (warmest)' : ''}`, c)) : theme.c
+  const autoScale = param('Colour · fit the scale to the scene (off = pinned)', false)
+  const cLo = param('Colour · scale from', 18, { min: -30, max: 60, step: 0.5, unit: '°C' })
+  const cHi = param('Colour · scale to', 27, { min: -30, max: 60, step: 0.5, unit: '°C' })
+  const solid = param('Colour · solid tone for print (off = spaced lines for pens)', true)
+  const steps = solid ? Math.round(param('Colour · steps, print', 48, { min: 4, max: 64, step: 1 })) : Math.round(param('Colour · pens, plot', 7, { min: 2, max: 16, step: 1 }))
+  const gapP = solid ? param('Colour · line spacing, print', 0.7, { min: 0.3, max: 4, step: 0.05, unit: 'mm' }) : param('Colour · line spacing, plot', 1.2, { min: 0.3, max: 8, step: 0.05, unit: 'mm' })
+  const penW = param('Colour · pen width, plot', 0.4, { min: 0.1, max: 2, step: 0.05, unit: 'mm' })
+  const blend = param('Colour · blend neighbouring steps (0 = hard bands)', 1, { min: 0, max: 1, step: 0.05 })
+  const isoN = Math.round(param('Colour · isotherms (contour lines)', 0, { min: 0, max: 40, step: 1 }))
+
+  const gridA = param('Arrows · grid spacing', Math.max(3, Math.round(B.w / 42)), { min: 2, max: 60, step: 0.5, unit: 'mm' })
+  const longest = param('Arrows · longest (share of the grid)', 1.5, { min: 0.2, max: 5, step: 0.05 })
+  const shortest = param('Arrows · shortest (still air)', 0.22, { min: 0, max: 1, step: 0.01 })
+  const evenness = param('Arrows · lift slow air (1 = true to speed, lower shows weak currents)', 0.6, { min: 0.1, max: 1.5, step: 0.05 })
+  const headS = param('Arrows · head size', 0.34, { min: 0.05, max: 1, step: 0.01 })
+  const filled = param('Arrows · filled heads', true)
+  const arrowW = param('Arrows · line width', Math.max(0.25, Math.round(B.w / 60) / 20), { min: 0.1, max: 2, step: 0.05, unit: 'mm' })
+  const arrowC = param('Arrows · colour (when over the field)', '#111111')
+
+  const axes = param('Sheet · scale bars along all edges', true)
+  const legend = Math.round(param('Sheet · legend: 0 none, 1 right, 2 below', 1, { min: 0, max: 2, step: 1 }))
+  const nProbe = Math.round(param('Sheet · probes (read temperature and speed at a point)', 2, { min: 0, max: 4, step: 1 }))
+  const caption = param('Sheet · caption with conditions', true)
+  const tx = param('Sheet · text height', Math.max(1.4, Math.round(B.w / 17) / 10), { min: 1, max: 12, step: 0.1, unit: 'mm' })
+  const lineC = param('Sheet · line and text colour', '#111111')
+  const lineW = param('Sheet · line width', 0.25, { min: 0.1, max: 1.5, step: 0.05, unit: 'mm' })
+
+  // ================================================================ sheet layout
+  const ax = axes ? tx * 5.2 : 0
+  const legW = legend === 1 ? tx * 9 : 0
+  const F = { x: B.x + ax, y: B.y + (axes ? tx * 3.6 : 0), w: 0, h: 0 }
+  F.w = B.w - ax * 2 - legW
+  const recH = stripes ? tx * 8 : 0, legH = legend === 2 ? tx * 6.5 : 0, capH = caption ? tx * 3 : 0
+  F.h = B.h - (F.y - B.y) - (axes ? tx * 3.6 : 0) - recH - legH - capH
+  const mPerMm = (realH * sc.toM) / F.h
+
+  // ================================================================ warming
+  const recAt = (y: number) => {
+    const f = Math.max(0, Math.min(RECORD_C.length - 1, y - REC0)), i = Math.min(RECORD_C.length - 2, Math.floor(f))
+    return RECORD_C[i] + (RECORD_C[i + 1] - RECORD_C[i]) * (f - i)
+  }
+  const playing = s.motion && fromRecord && runYears
+  const yearAt = (t: number) => (playing ? REC0 + (REC1 - REC0) * Math.min(1, t / yearsIn) : year)
+  const warmAt = (t: number) => (fromRecord ? recAt(yearAt(t)) : byHand) * exaggerate
+  const yearNow = yearAt(time), warm = warmAt(time)
+  const airNow = airBase + warm
+
+  // ================================================================ objects (sheet mm)
+  const objs: Obj[] = [], fans: Fan[] = []
+  const isNeutral = (t: number) => Math.abs(t - airBase) < 0.26
+  for (let i = 0; i < nObj; i++) {
+    const d = DEFAULTS[i], n = `Object ${i + 1}`
+    const shape = Math.round(param(`${n} · 0 block, 1 ellipse, 2 figure, 3 house, 4 fan or vent`, d[0], { min: 0, max: 4, step: 1 }))
+    const x = param(`${n} · x`, Math.round(F.x + d[1] * F.w), { min: 0, max: Math.round(s.w), step: 0.5, unit: 'mm' })
+    const y = param(`${n} · y`, Math.round(F.y + d[2] * F.h), { min: 0, max: Math.round(s.h), step: 0.5, unit: 'mm' })
+    const w = param(`${n} · width`, Math.round(d[3] * F.w), { min: 1, max: Math.round(s.w), step: 0.5, unit: 'mm' })
+    const h = param(`${n} · height`, Math.round(d[0] === 2 ? 0.472 * F.h : d[4] * F.w), { min: 1, max: Math.round(s.h), step: 0.5, unit: 'mm' })
+    const rot = param(`${n} · rotation`, d[5], { min: -180, max: 180, step: 1, unit: '°' })
+    const temp = param(`${n} · temperature (same as the air = neutral)`, d[6], { min: -30, max: 100, step: 0.5, unit: '°C' })
+    const label = String.fromCharCode(65 + i)
+    const a = (rot * Math.PI) / 180, ca = Math.cos(a), sa = Math.sin(a)
+    const place = (P: Poly): Poly => P.map(([px, py]) => [x + px * w * ca - py * h * sa, y + px * w * sa + py * h * ca] as Pt)
+    if (shape === 4) {
+      const v = param(`${n} · fan speed`, 0.5, { min: 0, max: 10, step: 0.05, unit: 'm/s' })
+      // a fan blows along its rotation angle (0 = right, 90 = down); its box is drawn across the flow
+      fans.push({ poly: place(UNIT.block), vx: v * ca, vy: v * sa, temp, neutral: isNeutral(temp), label, cx: x, cy: y, ang: a, w, h })
+      continue
+    }
+    const polys = (shape === 1 ? [UNIT.ellipse] : shape === 2 ? figure(w, h) : shape === 3 ? [UNIT.house] : [UNIT.block]).map(place).map((p) => clipPoly(p, F)).filter((p) => p.length > 3)
+    if (polys.length) objs.push({ polys, temp, neutral: isNeutral(temp), label, cx: x, cy: y })
+  }
+  // shapes from a drawing: colour gives the temperature
+  let svg: { paths: Pt[][]; colors: string[] } | null = null
+  try { svg = s.svg(svgName, { area: s.sheet }) } catch (e) { if (svgName) throw e }
+  if (svg) svg.paths.forEach((p, i) => {
+    const [r, , b] = hexRgb(svg!.colors[i] ?? '#000000'), bias = (r - b) / 255
+    const dT = Math.abs(bias) < 0.12 ? 0 : bias > 0 ? bias * svgHot : bias * svgCold
+    const L = polyLen(p), closed = p.length > 3 && Math.hypot(p[0][0] - p[p.length - 1][0], p[0][1] - p[p.length - 1][1]) < Math.max(0.6, L * 0.01)
+    const polys = (closed ? [p] : wallPolys(p, svgWall)).map((q) => clipPoly(q, F)).filter((q) => q.length > 3)
+    if (!polys.length) return
+    const bb = box(polys)
+    objs.push({ polys, temp: airBase + dT, neutral: dT === 0, label: '', cx: bb.x + bb.w / 2, cy: bb.y + bb.h / 2 })
+  })
+  const solids = objs.flatMap((o) => o.polys)
+  const boxes = solids.map((p) => box([p]))
+  const inside = (x: number, y: number, pad = 0) => {
+    for (let i = 0; i < solids.length; i++) {
+      const b = boxes[i]
+      if (x < b.x - pad || y < b.y - pad || x > b.x + b.w + pad || y > b.y + b.h + pad) continue
+      if (inPoly(solids[i], x, y)) return true
+      if (pad > 0 && distPoly(solids[i], x, y) < pad) return true
+    }
+    return false
+  }
+
+  // ================================================================ simulate the air
+  const cell = Math.max(F.w, F.h) / detail // mm
+  const nx = Math.max(12, Math.round(F.w / cell)), ny = Math.max(12, Math.round(F.h / cell))
+  const cw = F.w / nx, ch = F.h / ny
+  // free-fall speed for a 10 °C difference over the real height (m/s); sets how far air moves per step
+  const g = plan ? 0 : 9.81
+  const uFree = Math.sqrt((9.81 / 293) * 10 * realH * sc.toM)
+  const uMax = Math.max(plan ? 0.02 : uFree * 0.75, space > 0 ? Math.abs(wind) : 0, ...fans.map((f) => Math.hypot(f.vx, f.vy)))
+  const perStep = 1.5 / uMax                    // cells per step for 1 m/s
+  const hm = cell * mPerMm                      // metres per cell
+  const dt = perStep * hm                       // seconds of real time per step
+  const turn = Math.ceil(ny / 1.5)              // steps for one crossing of the space
+  const buoy = (g / 293) * dt * perStep         // cells per step, per step, per °C
+  const physics = JSON.stringify([s.motion, plan, realH, sc.toM, airBase, strat, space, wind, swirl, runFor, average, detail, F, wallTop, wallBot, wallL, wallR, trapped,
+    s.motion ? [fromRecord, year, byHand, exaggerate, runYears, yearsIn, motionRate] : warm, objs.map((o) => [o.polys, o.temp]), fans])
+  const spec: AirSpec = {
+    nx, ny, plan, space, wind: space > 0 ? wind * perStep : 0, buoy, swirl: swirl * 0.35,
+    loss: (Math.pow(1 - trapped, 1.5) * 1.6) / turn, strat: plan ? 0 : strat, walls: [wallTop, wallBot, wallL, wallR],
+    solid: objs.map((o) => ({ cells: raster(o.polys, F, nx, ny, false), temp: o.temp - airBase, neutral: o.neutral })),
+    fans: fans.map((f) => ({ cells: raster([f.poly], F, nx, ny, true), vx: f.vx * perStep, vy: f.vy * perStep, temp: f.temp - airBase, neutral: f.neutral })),
+    seed: s.seed,
+  }
+  // film frames use shorter steps than the run-up, so the air glides instead of jumping
+  const perFrame = (turn * motionRate) / 300, sub = Math.ceil(perFrame), slow = perFrame / sub
+  const flow = s.motion ? perStep * slow : perStep
+  let cut = false
+  const field = s.memo(physics, () => {
+    const air = new Air(spec)
+    const n = Math.ceil(runFor * turn), from = Math.floor(n * 0.5)
+    const avg = average && !s.motion
+    for (let i = 0; i < n; i++) {
+      air.step(warmAt(0))
+      if (avg && i >= from) air.accumulate()
+      if ((i & 15) === 0 && Date.now() - t0 > 5600) { cut = true; break } // the app stops a run at 8 s
+    }
+    if (avg) air.useAverage()
+    if (s.motion) air.slowDown(slow)
+    air.keep()
+    return air
+  })
+  let simSteps = Math.ceil(runFor * turn)
+  if (s.motion) {
+    // frames advance the same simulation in fixed steps, so preview and export show the same air
+    const want = Math.round(time * 30)
+    if (want < field.frame) field.restore()
+    while (field.frame < want) {
+      for (let i = 0; i < sub; i++) field.step(warmAt((field.frame + 1) / 30))
+      field.frame++
+      if (Date.now() - t0 > 6500) { cut = true; break } // carries on from here at the next frame
+    }
+    simSteps += field.frame * sub * slow
+  }
+  // values on the sheet: temperature in °C, velocity in m/s
+  const tempAt = (x: number, y: number) => airNow + field.T3((x - F.x) / cw + 0.5, (y - F.y) / ch + 0.5)
+  const velAt = (x: number, y: number): Pt => {
+    const p = field.vel((x - F.x) / cw + 0.5, (y - F.y) / ch + 0.5)
+    return [p[0] / flow, p[1] / flow]
+  }
+
+  // ================================================================ colour scale
+  let vTop = 0, tMin = Infinity, tMax = -Infinity
+  const temps: number[] = [], speeds: number[] = []
+  for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+    const x = F.x + (i + 0.5) * cw, y = F.y + (j + 0.5) * ch
+    if (field.isSolid(i, j)) continue
+    const t = tempAt(x, y), v = velAt(x, y), sp = Math.hypot(v[0], v[1])
+    temps.push(t); speeds.push(sp)
+    if (t < tMin) tMin = t; if (t > tMax) tMax = t; if (sp > vTop) vTop = sp
+  }
+  temps.sort((a, b) => a - b); speeds.sort((a, b) => a - b)
+  const q = (a: number[], f: number) => a[Math.min(a.length - 1, Math.floor(a.length * f))] ?? 0
+  const vRef = Math.max(1e-6, q(speeds, 0.985)) // full-length arrow
+  let lo = bySpeed ? 0 : cLo, hi = bySpeed ? niceUp(vRef) : cHi
+  if (!bySpeed && autoScale) { lo = q(temps, 0.01); hi = q(temps, 0.985) }
+  if (hi - lo < 1e-6) hi = lo + (bySpeed ? 0.1 : 1)
+  const unitAt = (x: number, y: number) => {
+    const v = bySpeed ? Math.hypot(...velAt(x, y)) : tempAt(x, y)
+    return (v - lo) / (hi - lo)
+  }
+
+  // ================================================================ colour field, built from lines
+  const colours = Array.from({ length: steps }, (_, i) => rampAt(ramp, steps === 1 ? 0.5 : i / (steps - 1)))
+  const toneW = solid ? gapP * 1.25 : penW
+  const tones = (prefix: string, w: number) => { // layers in scale order, made only when used
+    const L: ReturnType<typeof s.layer>[] = []
+    return (k: number) => (L[k] ??= s.layer(`${prefix} ${String(k + 1).padStart(2, '0')}`, { color: colours[k], width: w }))
+  }
+  // neighbouring steps interleave line by line (golden-ratio order), which mixes a few pens into a smooth gradient
+  const stepOf = (u: number, li: number) => {
+    if (beyond && u > 1) return -1
+    const c = u < 0 ? 0 : u > 1 ? 1 : u
+    const th = 0.5 + blend * (((li * 0.6180339887) % 1) - 0.5)
+    return Math.max(0, Math.min(steps - 1, Math.floor(c * (steps - 1) + th)))
+  }
+  const clear: { x: number; y: number; w: number; h: number }[] = [] // small windows kept free for text
+  const inClear = (x: number, y: number) => clear.some((c) => x > c.x && x < c.x + c.w && y > c.y && y < c.y + c.h)
+
+  // labels and probes first, so the field and the arrows can leave room for them
+  const probes: { x: number; y: number; t: string }[] = []
+  for (let i = 0; i < nProbe; i++) {
+    const def = [[0.56, 0.2], [0.52, 0.62], [0.1, 0.15], [0.9, 0.6]][i]
+    const x = param(`Probe ${i + 1} · x`, Math.round(F.x + def[0] * F.w), { min: 0, max: Math.round(s.w), step: 0.5, unit: 'mm' })
+    const y = param(`Probe ${i + 1} · y`, Math.round(F.y + def[1] * F.h), { min: 0, max: Math.round(s.h), step: 0.5, unit: 'mm' })
+    if (x < F.x || y < F.y || x > F.x + F.w || y > F.y + F.h || inside(x, y)) continue
+    const t = `P${i + 1}  ${fmtT(tempAt(x, y))}  ${fmtV(Math.hypot(...velAt(x, y)))}`
+    const w = s.textWidth(t, { size: tx * 0.8 })
+    const left = x + tx * 2 + w > F.x + F.w
+    probes.push({ x, y, t })
+    clear.push({ x: left ? x - tx * 2 - w : x + tx * 0.9, y: y - tx * 1.05, w: w + tx * 1.1, h: tx * 2.1 })
+  }
+
+  const hasField = view !== 1
+  let runs = 0
+  const order: { k: number; p: Pt[]; key: number }[] = []
+  if (hasField) {
+    const ds = Math.max(0.5, Math.min(cell / 2, 2)), n = Math.max(1, Math.round(F.h / gapP)), dy = F.h / n
+    const inset = toneW / 2
+    for (let li = 0; li < n; li++) {
+      const y = F.y + (li + 0.5) * dy
+      for (const [xa, xb] of freeSpans(solids, boxes, y, F.x + inset, F.x + F.w - inset, clear)) {
+        if (xb - xa < 0.05) continue
+        const m = Math.max(1, Math.ceil((xb - xa) / ds))
+        let k0 = stepOf(unitAt(xa, y), li), x0 = xa
+        for (let i = 1; i <= m; i++) {
+          const x = xa + ((xb - xa) * i) / m
+          const k = i === m ? -2 : stepOf(unitAt(x, y), li)
+          if (k === k0) continue
+          let xe = xb
+          if (i < m) { // find the exact place where the step changes
+            let a = x - (xb - xa) / m, b = x
+            for (let n = 0; n < 4; n++) { const c = (a + b) / 2; if (stepOf(unitAt(c, y), li) === k0) a = c; else b = c }
+            xe = (a + b) / 2
+          }
+          if (k0 >= 0 && xe > x0) order.push({ k: k0, p: [[x0, y], [xe, y]], key: (y - F.y) / F.h })
+          x0 = xe; k0 = k
+        }
+      }
+    }
+    const tone = tones('Field', toneW)
+    for (let k = 0; k < steps; k++) for (const r of order) if (r.k === k) { tone(k).add(r.p, { key: r.key }); runs++ }
+  }
+
+  // ================================================================ isotherms
+  if (isoN > 0) {
+    const iso = s.layer('Isotherms', { color: lineC, width: lineW })
+    const d = Math.max(1, cell * 0.6), gx = Math.ceil(F.w / d), gy = Math.ceil(F.h / d)
+    const G = new Float32Array((gx + 1) * (gy + 1)), M = new Uint8Array(G.length)
+    for (let j = 0; j <= gy; j++) for (let i = 0; i <= gx; i++) {
+      const x = F.x + (i / gx) * F.w, y = F.y + (j / gy) * F.h, k = j * (gx + 1) + i
+      G[k] = unitAt(x, y); M[k] = inside(x, y) || inClear(x, y) ? 1 : 0
+    }
+    for (let l = 0; l < isoN; l++)
+      for (const c of contour(G, M, gx, gy, (l + 0.5) / isoN)) iso.add(c.map(([x, y]) => [F.x + (x / gx) * F.w, F.y + (y / gy) * F.h] as Pt))
+  }
+
+  // ================================================================ arrows on a grid
+  let arrows = 0
+  if (view !== 2) {
+    const ca = Math.max(1, Math.round(F.w / gridA)), ra = Math.max(1, Math.round(F.h / gridA))
+    const gx = F.w / ca, gy = F.h / ra, gm = Math.min(gx, gy)
+    const tone = view === 1 ? tones('Arrows', arrowW) : null
+    const black = view === 0 ? s.layer('Arrows', { color: arrowC, width: arrowW }) : null
+    const list: { k: number; p: Pt[]; key: number }[] = []
+    for (let j = 0; j < ra; j++) for (let i = 0; i < ca; i++) {
+      const x = F.x + (i + 0.5) * gx, y = F.y + (j + 0.5) * gy
+      if (inside(x, y, arrowW) || inClear(x, y)) continue
+      const [vx, vy] = velAt(x, y), sp = Math.hypot(vx, vy)
+      const dx = sp > 1e-9 ? vx / sp : 1, dy = sp > 1e-9 ? vy / sp : 0
+      const f = Math.pow(Math.min(1, sp / vRef), evenness)
+      let L = gm * (shortest + (longest - shortest) * f)
+      // shorten until the arrow stays in the air and on the plate
+      const ok = (l: number) => {
+        for (const t of [-0.5, -0.25, 0.25, 0.5]) {
+          const px = x + dx * l * t, py = y + dy * l * t
+          if (px < F.x + 0.3 || py < F.y + 0.3 || px > F.x + F.w - 0.3 || py > F.y + F.h - 0.3 || inside(px, py, arrowW * 0.6) || inClear(px, py)) return false
+        }
+        return true
+      }
+      for (let n = 0; n < 8 && !ok(L); n++) L *= 0.72
+      const k = view === 1 ? stepOf(unitAt(x, y), (i * 7 + j * 13) % 97) : 0
+      if (k < 0) continue
+      list.push({ k, p: arrow(x, y, dx, dy, L, Math.min(L * 0.75, gm * headS * (0.45 + 0.55 * f)), filled, arrowW), key: 1 + j / ra })
+      arrows++
+    }
+    if (black) for (const a of list) black.add(a.p, { key: a.key })
+    if (tone) for (let k = 0; k < steps; k++) for (const a of list) if (a.k === k) tone(k).add(a.p, { key: a.key })
+  }
+
+  // ================================================================ objects, labels, probes
+  const ink = s.layer('Lines and text', { color: lineC, width: lineW })
+  const put = (t: string, x: number, y: number, size = tx, align: 'left' | 'centre' | 'right' = 'left') => ink.add(s.text(t, x, y, { size, align }))
+  if (showObj) {
+    for (const o of objs) for (const p of o.polys) ink.add(close(p))
+    for (const f of fans) {
+      ink.add(close(f.poly))
+      const c = Math.cos(f.ang), n = Math.sin(f.ang), r = Math.min(f.w, f.h) * 0.3
+      ink.add([[f.cx - c * r - n * r, f.cy - n * r + c * r], [f.cx + c * r, f.cy + n * r], [f.cx - c * r + n * r, f.cy - n * r - c * r]])
+    }
+  }
+  if (showLab) for (const o of objs) {
+    if (!o.label) continue
+    const b = box(o.polys), cx = b.x + b.w / 2, t = o.neutral ? o.label : `${o.label}  ${fmtT(o.temp)}`
+    const body = o.polys[o.polys.length - 1], bb = box([body])
+    let cy = bb.y + bb.h / 2
+    const fits = (str: string, size: number) => { const w = s.textWidth(str, { size }) / 2 + size * 0.4; return [-1, -0.5, 0, 0.5, 1].every((a) => inPoly(body, cx + a * w, cy - size) && inPoly(body, cx + a * w, cy + size)) }
+    let size = 0
+    for (const z of [tx, tx * 0.8, tx * 0.65]) for (const f of o.polys.length > 1 ? [0.3, 0.2, 0.5] : [0.5, 0.6, 0.4, 0.7]) if (!size) { cy = bb.y + bb.h * f; if (fits(t, z)) size = z }
+    if (!size) cy = bb.y + bb.h / 2
+    if (size) put(t, cx, cy + size / 2, size, 'centre')
+    else if (fits(o.label, tx * 0.8)) put(o.label, cx, cy + tx * 0.4, tx * 0.8, 'centre')
+  }
+  probes.forEach((p, i) => {
+    const r = tx * 0.6, c = clear[i]
+    ink.add([[p.x - r, p.y], [p.x + r, p.y]]).add([[p.x, p.y - r], [p.x, p.y + r]])
+    put(p.t, c.x + tx * 0.5, p.y + tx * 0.4, tx * 0.8)
+  })
+
+  // ================================================================ frame and scale bars
+  ink.add([[F.x, F.y], [F.x + F.w, F.y], [F.x + F.w, F.y + F.h], [F.x, F.y + F.h], [F.x, F.y]])
+  if (axes) {
+    const unitPerMm = realH / F.h
+    const major = niceStep((F.h * unitPerMm) / 8), dec = Math.max(0, -Math.floor(Math.log10(major) + 1e-9))
+    const ticks = (len: number, at: (p: number, long: number, label: string | null) => void) => {
+      const n = Math.floor((len * unitPerMm) / (major / 10) + 1e-6)
+      for (let i = 0; i <= n; i++) at((i * major) / 10 / unitPerMm, i % 10 === 0 ? tx * 1.1 : i % 5 === 0 ? tx * 0.75 : tx * 0.4, i % 10 === 0 ? ((i / 10) * major).toFixed(dec) : null)
+    }
+    ticks(F.w, (p, l, t) => {
+      const x = F.x + p
+      ink.add([[x, F.y], [x, F.y - l]]).add([[x, F.y + F.h], [x, F.y + F.h + l]])
+      if (t !== null) { put(t, x, F.y - tx * 1.6, tx * 0.85, 'centre'); put(t, x, F.y + F.h + tx * 2.5, tx * 0.85, 'centre') }
+    })
+    ticks(F.h, (p, l, t) => { // height counts up from the ground
+      const y = F.y + F.h - p
+      ink.add([[F.x, y], [F.x - l, y]]).add([[F.x + F.w, y], [F.x + F.w + l, y]])
+      if (t !== null && p > 0) { put(t, F.x - tx * 1.6, y + tx * 0.42, tx * 0.85, 'right'); put(t, F.x + F.w + tx * 1.6, y + tx * 0.42, tx * 0.85) }
+    })
+    put(sc.unit, F.x - tx * 1.6, F.y + F.h + tx * 0.9, tx * 0.85, 'right')
+  }
+
+  // ================================================================ legend
+  const unit = bySpeed ? 'm/s' : '°C'
+  const stepL = niceStep((hi - lo) / 7), decL = Math.max(0, -Math.floor(Math.log10(stepL) + 1e-9))
+  const toneL = tones(view === 1 ? 'Arrows' : 'Field', view === 1 ? arrowW : toneW)
+  const barPitch = view === 1 && !hasField ? Math.max(arrowW, 0.5) : gapP
+  const top = bySpeed ? vTop : tMax, bot = bySpeed ? 0 : tMin
+  const fmtL = (v: number) => (bySpeed ? v.toFixed(Math.max(2, decL)) : v.toFixed(Math.max(1, decL)))
+  if (legend === 1) {
+    const x = F.x + F.w + ax + tx * 0.6, w = tx * 2, y = F.y + tx * 3, h = F.h - tx * 6, n = Math.round(h / barPitch)
+    for (let i = 0; i < n; i++) { const u = 1 - (i + 0.5) / n, yy = y + ((i + 0.5) * h) / n; toneL(stepOf(u, i)).add([[x + toneW / 2, yy], [x + w - toneW / 2, yy]], { key: 2 }) }
+    ink.add([[x, y], [x + w, y], [x + w, y + h], [x, y + h], [x, y]])
+    for (let v = Math.ceil(lo / stepL - 1e-6) * stepL; v <= hi + 1e-6; v += stepL) {
+      const yy = y + h * (1 - (v - lo) / (hi - lo))
+      ink.add([[x + w, yy], [x + w + tx * 0.5, yy]]); put(fmtL(v), x + w + tx * 0.9, yy + tx * 0.42, tx * 0.85)
+    }
+    const tri = (cy: number, d: number) => ink.add([[x, cy + d * 0.5 * tx], [x + tx, cy + d * 0.5 * tx], [x + tx / 2, cy - d * 0.5 * tx], [x, cy + d * 0.5 * tx]])
+    tri(y - tx * 1.3, 1); put(fmtL(top), x + tx * 1.5, y - tx * 0.9, tx * 0.85)
+    tri(y + h + tx * 1.5, -1); put(fmtL(bot), x + tx * 1.5, y + h + tx * 1.9, tx * 0.85)
+    put(unit, x, F.y + tx * 0.6, tx * 0.85)
+  }
+  let yy = F.y + F.h + (axes ? tx * 3.6 : 0)
+  if (legend === 2) {
+    const x = F.x, w = F.w, y = yy + tx * 0.8, h = tx * 2, n = Math.round(w / barPitch)
+    for (let i = 0; i < n; i++) { const xx = x + ((i + 0.5) * w) / n; toneL(stepOf((i + 0.5) / n, i)).add([[xx, y + toneW / 2], [xx, y + h - toneW / 2]], { key: 2 }) }
+    ink.add([[x, y], [x + w, y], [x + w, y + h], [x, y + h], [x, y]])
+    for (let v = Math.ceil(lo / stepL - 1e-6) * stepL; v <= hi + 1e-6; v += stepL) {
+      const xx = x + (w * (v - lo)) / (hi - lo)
+      ink.add([[xx, y + h], [xx, y + h + tx * 0.5]]); put(fmtL(v), xx, y + h + tx * 1.7, tx * 0.85, 'centre')
+    }
+    put(unit, x - tx * 0.8, y + h / 2 + tx * 0.4, tx * 0.85, 'right')
+    yy += legH
+  }
+
+  // ================================================================ the record: one bar per year, 1880 to 2025
+  if (stripes) {
+    const x = F.x, w = F.w / RECORD_C.length, y = yy + tx * 2.2, h = tx * 2.6
+    const rLo = Math.min(...RECORD_C), rHi = Math.max(...RECORD_C)
+    const pitch = Math.max(0.3, Math.min(barPitch, w)), per = Math.max(1, Math.round(w / pitch))
+    RECORD_C.forEach((v, i) => {
+      if (playing && REC0 + i > yearNow + 0.5) return // in Motion the record is written year by year
+      for (let k = 0; k < per; k++) {
+        const xx = x + (i + (k + 0.5) / per) * w
+        toneL(Math.max(0, Math.min(steps - 1, Math.round(((v - rLo) / (rHi - rLo)) * (steps - 1))))).add([[xx, y + toneW / 2], [xx, y + h - toneW / 2]], { key: 3 + i / 1000 })
+      }
+    })
+    ink.add([[x, y], [x + F.w, y], [x + F.w, y + h], [x, y + h], [x, y]])
+    put(String(REC0), x, y + h + tx * 1.6, tx * 0.85); put(String(REC1), x + F.w, y + h + tx * 1.6, tx * 0.85, 'right')
+    put('GLOBAL MEAN TEMPERATURE, ONE BAR PER YEAR (NASA GISTEMP)', x + F.w / 2, y + h + tx * 1.6, tx * 0.7, 'centre')
+    if (fromRecord) {
+      const xm = x + (yearNow - REC0 + 0.5) * w, t = `${Math.round(yearNow)}  ${recAt(yearNow) < 0 ? '' : '+'}${recAt(yearNow).toFixed(2)} °C`
+      ink.add([[xm - tx * 0.4, y - tx * 0.9], [xm + tx * 0.4, y - tx * 0.9], [xm, y - tx * 0.15], [xm - tx * 0.4, y - tx * 0.9]])
+      const tw = s.textWidth(t, { size: tx * 0.85 })
+      if (xm + tx + tw > x + F.w) put(t, xm - tx * 1.1, y - tx * 0.3, tx * 0.85, 'right'); else put(t, xm + tx * 0.8, y - tx * 0.3, tx * 0.85)
+    }
+    yy += recH
+  }
+  if (caption) {
+    const c = [`AIR ${airBase.toFixed(1)} + ${warm.toFixed(2)} °C${exaggerate !== 1 ? ` (WARMING x${exaggerate})` : ''}`, `HEAT TRAPPED ${Math.round(trapped * 100)}%`,
+      `MAX ${fmtV(vTop)}`, `T+${fmtTime(simSteps * dt)}`, `${nx} x ${ny} CELLS`].join('   /   ')
+    let size = tx * 0.8
+    const w = s.textWidth(c, { size })
+    if (w > F.w) size *= F.w / w
+    put(c, F.x, yy + tx * 1.9, size)
+  }
+
+  // ================================================================ log
+  s.log(`${nx} × ${ny} cells, ${Math.round(simSteps)} steps (${fmtTime(simSteps * dt)} of real time) · ${objs.length} solid objects, ${fans.length} fans`)
+  s.log(`air ${airNow.toFixed(2)} °C (${warm.toFixed(2)} from warming) · field ${tMin.toFixed(1)} to ${tMax.toFixed(1)} °C · fastest ${fmtV(vTop)}`)
+  const over = temps.filter((t) => t > hi).length / Math.max(1, temps.length)
+  if (!bySpeed) s.log(`${Math.round(over * 100)}% of the air is above the scale${beyond ? ' (bare paper)' : ''}`)
+  s.log(`${arrows} arrows · ${runs} colour runs in ${hasField ? steps : 0} steps · ${Date.now() - t0} ms`)
+  if (plan && !fans.length && !(space > 0 && wind)) s.log('Plan view has no gravity: add a fan (shape 4), or open the space and set a wind, to move the air.')
+  if (wind && space === 0) s.log('Wind is ignored in a closed room: set Air · space to 1 or 2.')
+  if (cut) s.log('Stopped the simulation early to stay inside the 8 s limit: lower simulation detail or turnovers.')
+})
+
+// ==================================================================== the air
+interface AirSpec {
+  nx: number; ny: number; plan: boolean; space: number; wind: number; buoy: number; swirl: number; loss: number; strat: number
+  walls: number[] // top, bottom, left, right: °C against the air, 0 = insulated
+  solid: { cells: number[]; temp: number; neutral: boolean }[]
+  fans: { cells: number[]; vx: number; vy: number; temp: number; neutral: boolean }[]
+  seed: number
+}
+
+/** Semi-Lagrangian solver on a staggered grid. Cells 1..nx, 1..ny inside a border; u = left face, v = top face of a cell.
+ *  Speeds in cells per step, T in °C against the surrounding air. */
+class Air {
+  S: number; N: number
+  u: Float32Array; v: Float32Array; T: Float32Array; p: Float32Array
+  private u2: Float32Array; private v2: Float32Array; private T2: Float32Array
+  private kind: Uint8Array // 0 air, 1 solid or wall, 2 open border
+  private fu: Uint8Array; private fv: Uint8Array; private inv: Float32Array
+  private fixT: Float32Array // NaN = not fixed
+  private ownT: Int16Array   // index of the object that fixes T, -1 none
+  private strat: Float32Array
+  private active: Int32Array[] = [] // red and black air cells
+  private neutralCells: number[] = []
+  private au: Float32Array; private av: Float32Array; private aT: Float32Array; private nAvg = 0
+  private saved: Float32Array[] = []
+  frame = 0
+  private f = 1 // length of a step against the normal one
+
+  constructor(private a: AirSpec) {
+    const { nx, ny } = a
+    const S = (this.S = nx + 2), N = (this.N = S * (ny + 2))
+    const f = () => new Float32Array(N)
+    this.u = f(); this.v = f(); this.T = f(); this.p = f(); this.u2 = f(); this.v2 = f(); this.T2 = f()
+    this.inv = f(); this.au = f(); this.av = f(); this.aT = f(); this.strat = f(); this.fixT = f().fill(NaN)
+    this.kind = new Uint8Array(N); this.fu = new Uint8Array(N); this.fv = new Uint8Array(N); this.ownT = new Int16Array(N).fill(-1)
+    const K = this.kind
+    const sides = a.space > 0 ? 2 : 1, cap = a.space === 2 ? 2 : 1, ground = a.space === 2 && a.plan ? 2 : 1
+    for (let j = 0; j < ny + 2; j++) for (let i = 0; i < S; i++) {
+      const k = j * S + i
+      this.strat[k] = a.strat * (0.5 - (Math.min(ny, Math.max(1, j)) - 0.5) / ny)
+      if (j === 0) K[k] = cap; else if (j === ny + 1) K[k] = ground; else if (i === 0 || i === nx + 1) K[k] = sides
+      const wall = j === 0 ? a.walls[0] : j === ny + 1 ? a.walls[1] : i === 0 ? a.walls[2] : i === nx + 1 ? a.walls[3] : 0
+      if (K[k] === 1 && wall) this.fixT[k] = wall + this.strat[k]
+      if (K[k] === 2) this.fixT[k] = this.strat[k]
+    }
+    a.solid.forEach((o, oi) => { for (const c of o.cells) { const k = ((c / nx) | 0) * S + S + (c % nx) + 1; K[k] = 1; if (o.neutral) { this.neutralCells.push(k); this.ownT[k] = -1; this.fixT[k] = NaN } else this.ownT[k] = oi } })
+    const inlet = a.wind > 0 ? 0 : a.wind < 0 ? nx + 1 : -1
+    const red: number[] = [], black: number[] = []
+    for (let j = 1; j <= ny + 1; j++) for (let i = 1; i <= nx + 1; i++) {
+      const k = j * S + i
+      if (j <= ny) { const free = K[k] !== 1 && K[k - 1] !== 1 && !(K[k] === 2 && K[k - 1] === 2); this.fu[k] = free ? 1 : 0; if (free && ((inlet === 0 && i === 1) || (inlet === nx + 1 && i === nx + 1))) { this.fu[k] = 0; this.u[k] = a.wind } }
+      if (i <= nx) this.fv[k] = K[k] !== 1 && K[k - S] !== 1 && !(K[k] === 2 && K[k - S] === 2) ? 1 : 0
+    }
+    for (let j = 1; j <= ny; j++) for (let i = 1; i <= nx; i++) {
+      const k = j * S + i
+      if (K[k]) continue
+      this.T[k] = this.strat[k]
+      if (a.wind) { if (this.fu[k]) this.u[k] = a.wind }
+      const n = this.fu[k] + this.fu[k + 1] + this.fv[k] + this.fv[k + S]
+      this.inv[k] = n ? 1 / n : 0
+      if (n) ((i + j) & 1 ? red : black).push(k)
+      // a trace of disturbance so symmetrical scenes do not stay artificially symmetrical
+      this.T[k] += 0.02 * Math.sin(i * 12.9898 + j * 78.233 + a.seed)
+    }
+    this.active = [Int32Array.from(red), Int32Array.from(black)]
+  }
+  isSolid(i: number, j: number) { return this.kind[(j + 1) * this.S + i + 1] === 1 }
+
+  step(warming: number) {
+    const { a, S, kind: K, fu, fv, fixT, ownT, strat } = this
+    const { nx, ny } = a
+    let { u, v, T } = this
+    // surfaces: an object keeps its own temperature, so warmer air shrinks the difference
+    for (let k = 0; k < this.N; k++) {
+      if (ownT[k] >= 0) T[k] = a.solid[ownT[k]].temp - warming
+      else if (fixT[k] === fixT[k]) T[k] = fixT[k]
+    }
+    for (let i = 1; i <= nx; i++) { if (fixT[i] !== fixT[i]) T[i] = T[i + S]; const b = (ny + 1) * S + i; if (fixT[b] !== fixT[b]) T[b] = T[b - S] }
+    for (let j = 0; j <= ny + 1; j++) { const k = j * S; if (fixT[k] !== fixT[k]) T[k] = T[k + 1]; const r = k + nx + 1; if (fixT[r] !== fixT[r]) T[r] = T[r - 1] }
+    for (const k of this.neutralCells) { // a neutral object takes the temperature of the air around it
+      T[k] = (T[k - 1] + T[k + 1] + T[k - S] + T[k + S]) / 4
+    }
+    // carry velocity and heat along the flow
+    const { u2, v2, T2 } = this
+    const iMax = nx + 1, jMax = ny + 1
+    const smp = (A: Float32Array, x: number, y: number) => {
+      if (x < 0) x = 0; else if (x > iMax - 0.001) x = iMax - 0.001
+      if (y < 0) y = 0; else if (y > jMax - 0.001) y = jMax - 0.001
+      const i = x | 0, j = y | 0, fx = x - i, fy = y - j, k = j * S + i
+      return (A[k] * (1 - fx) + A[k + 1] * fx) * (1 - fy) + (A[k + S] * (1 - fx) + A[k + S + 1] * fx) * fy
+    }
+    for (let j = 1; j <= ny + 1; j++) for (let i = 1; i <= nx + 1; i++) {
+      const k = j * S + i
+      if (j <= ny && fu[k]) { // u lives at (i - 0.5, j)
+        const vx = u[k], vy = (v[k - 1] + v[k] + v[k - 1 + S] + v[k + S]) / 4
+        const mx = i - 0.5 * vx, my = j - 0.5 * vy // u-index coordinates
+        const ux = smp(u, mx, my), uy = smp(v, mx - 0.5, my + 0.5)
+        u2[k] = smp(u, i - ux, j - uy)
+      } else u2[k] = u[k]
+      if (i <= nx && fv[k]) { // v lives at (i, j - 0.5)
+        const vy = v[k], vx = (u[k - S] + u[k] + u[k - S + 1] + u[k + 1]) / 4
+        const mx = i - 0.5 * vx, my = j - 0.5 * vy
+        const ux = smp(u, mx + 0.5, my - 0.5), uy = smp(v, mx, my)
+        v2[k] = smp(v, i - ux, j - uy)
+      } else v2[k] = v[k]
+    }
+    const loss = a.loss, air = 0.03 * this.f, skin = 0.12 * this.f
+    T2.set(T)
+    for (let j = 1; j <= ny; j++) for (let i = 1; i <= nx; i++) {
+      const k = j * S + i
+      if (K[k]) continue
+      const vx = (u[k] + u[k + 1]) / 2, vy = (v[k] + v[k + S]) / 2
+      const mx = i - 0.5 * vx, my = j - 0.5 * vy
+      const ux = smp(u, mx + 0.5, my), uy = smp(v, mx, my + 0.5)
+      let t = smp(T, i - ux, j - uy)
+      const c = T[k], l = K[k - 1], r = K[k + 1], o = K[k - S], d = K[k + S]
+      // conduction: gentle through the air, stronger from a surface
+      t += (l ? skin : air) * (T[k - 1] - c) + (r ? skin : air) * (T[k + 1] - c) + (o ? skin : air) * (T[k - S] - c) + (d ? skin : air) * (T[k + S] - c)
+      T2[k] = t + loss * (strat[k] - t)
+    }
+    this.u = u2; this.u2 = u; this.v = v2; this.v2 = v; this.T = T2; this.T2 = T
+    ;({ u, v, T } = this)
+    // buoyancy
+    if (a.buoy) for (let j = 2; j <= ny + 1; j++) for (let k = j * S + 1, e = k + nx; k < e; k++) if (fv[k]) v[k] -= (a.buoy * (T[k] + T[k - S] - strat[k] - strat[k - S])) / 2
+    // vorticity confinement keeps small eddies alive
+    if (a.swirl > 0) {
+      const w = this.T2
+      for (let j = 2; j < ny; j++) for (let i = 2; i < nx; i++) { const k = j * S + i; w[k] = K[k] ? 0 : 0.25 * (v[k + 1] + v[k + 1 + S] - v[k - 1] - v[k - 1 + S]) - 0.25 * (u[k + S] + u[k + 1 + S] - u[k - S] - u[k + 1 - S]) }
+      for (let j = 3; j < ny - 1; j++) for (let i = 3; i < nx - 1; i++) {
+        const k = j * S + i
+        if (K[k]) continue
+        const gx = Math.abs(w[k + 1]) - Math.abs(w[k - 1]), gy = Math.abs(w[k + S]) - Math.abs(w[k - S]), l = Math.sqrt(gx * gx + gy * gy) + 1e-5
+        const fx = (a.swirl * w[k] * gy) / l, fy = (-a.swirl * w[k] * gx) / l
+        if (fu[k]) u[k] += fx; if (fv[k]) v[k] += fy
+      }
+    }
+    for (const f of a.fans) for (const c of f.cells) {
+      const k = ((c / nx) | 0) * S + S + (c % nx) + 1
+      if (K[k]) continue
+      if (fu[k]) u[k] = f.vx; if (fv[k]) v[k] = f.vy
+      if (!f.neutral) T[k] += 0.3 * this.f * (f.temp - warming - T[k])
+    }
+    this.project(18)
+  }
+
+  /** Make the flow divergence-free (air is neither made nor lost). */
+  private project(iters: number) {
+    const { S, u, v, p, fu, fv, inv } = this
+    const om = 1.82
+    const div = this.T2
+    for (const set of this.active) for (let q = 0; q < set.length; q++) { const k = set[q]; div[k] = u[k + 1] - u[k] + v[k + S] - v[k] }
+    for (let it = 0; it < iters; it++) for (const set of this.active) for (let q = 0; q < set.length; q++) {
+      const k = set[q]
+      const pn = (fu[k] * p[k - 1] + fu[k + 1] * p[k + 1] + fv[k] * p[k - S] + fv[k + S] * p[k + S] - div[k]) * inv[k]
+      p[k] += om * (pn - p[k])
+    }
+    for (let j = 1; j <= this.a.ny + 1; j++) for (let i = 1; i <= this.a.nx + 1; i++) {
+      const k = j * S + i
+      if (fu[k]) u[k] -= p[k] - p[k - 1]
+      if (fv[k]) v[k] -= p[k] - p[k - S]
+    }
+  }
+
+  slowDown(f: number) {
+    const a = this.a
+    for (const A of [this.u, this.v, this.u2, this.v2]) for (let k = 0; k < this.N; k++) A[k] *= f
+    this.a = { ...a, buoy: a.buoy * f * f, swirl: a.swirl * f, loss: a.loss * f, wind: a.wind * f, fans: a.fans.map((x) => ({ ...x, vx: x.vx * f, vy: x.vy * f })) }
+    this.f = f
+  }
+
+  accumulate() { this.nAvg++; const { u, v, T, au, av, aT } = this; for (let k = 0; k < this.N; k++) { au[k] += u[k]; av[k] += v[k]; aT[k] += T[k] } }
+  useAverage() { if (!this.nAvg) return; const n = this.nAvg; for (let k = 0; k < this.N; k++) { this.u[k] = this.au[k] / n; this.v[k] = this.av[k] / n; this.T[k] = this.aT[k] / n } }
+  keep() { this.saved = [this.u, this.v, this.T, this.p].map((x) => x.slice()); this.frame = 0 }
+  restore() { const [u, v, T, p] = this.saved; this.u.set(u); this.v.set(v); this.T.set(T); this.p.set(p); this.frame = 0 }
+
+  /** Temperature, smoothed over 3 × 3 cells so colour bands have no facets. x, y in cell coordinates (cell 1 centred on 1). */
+  T3(x: number, y: number): number {
+    const { S, T, a } = this
+    const i = Math.max(1, Math.min(a.nx, Math.round(x))), j = Math.max(1, Math.min(a.ny, Math.round(y)))
+    const fx = Math.max(-0.5, Math.min(0.5, x - i)), fy = Math.max(-0.5, Math.min(0.5, y - j)), k = j * S + i
+    const x0 = 0.5 * (0.5 - fx) ** 2, x2 = 0.5 * (0.5 + fx) ** 2, x1 = 1 - x0 - x2
+    const row = (q: number) => x0 * T[q - 1] + x1 * T[q] + x2 * T[q + 1]
+    const y0 = 0.5 * (0.5 - fy) ** 2, y2 = 0.5 * (0.5 + fy) ** 2
+    return y0 * row(k - S) + (1 - y0 - y2) * row(k) + y2 * row(k + S)
+  }
+  vel(x: number, y: number): Pt {
+    const { S, a } = this
+    const bil = (A: Float32Array, px: number, py: number) => {
+      px = Math.max(0, Math.min(a.nx + 0.999, px)); py = Math.max(0, Math.min(a.ny + 0.999, py))
+      const i = px | 0, j = py | 0, fx = px - i, fy = py - j, k = j * S + i
+      return (A[k] * (1 - fx) + A[k + 1] * fx) * (1 - fy) + (A[k + S] * (1 - fx) + A[k + S + 1] * fx) * fy
+    }
+    // along the border the air slides: read the first row of cells, not the wall behind it
+    const yu = Math.max(1, Math.min(a.ny, y)), xv = Math.max(1, Math.min(a.nx, x))
+    return [bil(this.u, x + 0.5, yu), bil(this.v, xv, y + 0.5)]
+  }
+}
+
+// ==================================================================== shapes
+const UNIT = {
+  block: [[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5], [-0.5, -0.5]] as Poly,
+  house: [[-0.5, 0.5], [-0.5, -0.08], [0, -0.5], [0.5, -0.08], [0.5, 0.5], [-0.5, 0.5]] as Poly,
+  ellipse: Array.from({ length: 73 }, (_, i) => [0.5 * Math.cos((i * Math.PI) / 36), 0.5 * Math.sin((i * Math.PI) / 36)] as Pt),
+}
+
+/** A plain standing figure, front on: head and body as two shapes, in unit coordinates of its box. */
+function figure(w: number, h: number): Poly[] {
+  const k = h / w, r = 0.066 // head half-height as a share of the height; k keeps widths in proportion
+  const head = Array.from({ length: 41 }, (_, i) => [r * 0.78 * k * Math.cos((i * Math.PI) / 20), -0.5 + r + r * Math.sin((i * Math.PI) / 20)] as Pt)
+  // right half from the neck down to the crotch; rounded by corner cutting, then mirrored
+  let half: Pt[] = [[0, -0.362], [0.13, -0.36], [0.17, -0.345], [0.42, -0.325], [0.5, -0.27], [0.5, -0.1], [0.47, 0.06], [0.4, 0.1], [0.37, 0.2], [0.3, 0.42], [0.3, 0.5], [0.06, 0.5], [0.05, 0.3], [0.035, 0.1], [0, 0.07]]
+  for (let n = 0; n < 3; n++) {
+    const q: Pt[] = [half[0]]
+    for (let i = 0; i < half.length - 1; i++) {
+      const [ax, ay] = half[i], [bx, by] = half[i + 1]
+      q.push([ax * 0.75 + bx * 0.25, ay * 0.75 + by * 0.25], [ax * 0.25 + bx * 0.75, ay * 0.25 + by * 0.75])
+    }
+    q.push(half[half.length - 1])
+    half = q
+  }
+  const body: Poly = [...half, ...half.slice(0, -1).reverse().map(([x, y]) => [-x, y] as Pt)]
+  return [head, body]
+}
+
+function wallPolys(p: Poly, t: number): Poly[] {
+  const out: Poly[] = []
+  for (let i = 1; i < p.length; i++) {
+    const [ax, ay] = p[i - 1], [bx, by] = p[i], L = Math.hypot(bx - ax, by - ay)
+    if (L < 1e-6) continue
+    const ex = ((bx - ax) / L) * t * 0.5, ey = ((by - ay) / L) * t * 0.5
+    out.push([[ax - ex - ey, ay - ey + ex], [bx + ex - ey, by + ey + ex], [bx + ex + ey, by + ey - ex], [ax - ex + ey, ay - ey - ex], [ax - ex - ey, ay - ey + ex]])
+  }
+  return out
+}
+
+/** Cut a polygon to the frame (Sutherland-Hodgman). */
+function clipPoly(P: Poly, F: { x: number; y: number; w: number; h: number }): Poly {
+  let out = P
+  const sides: [(p: Pt) => number][] = [[(p) => p[0] - F.x], [(p) => F.x + F.w - p[0]], [(p) => p[1] - F.y], [(p) => F.y + F.h - p[1]]]
+  for (const [d] of sides) {
+    const src = out
+    out = []
+    for (let i = 0; i < src.length; i++) {
+      const a = src[i], b = src[(i + 1) % src.length], da = d(a), db = d(b)
+      if (da >= 0) out.push(a)
+      if (da >= 0 !== db >= 0) { const t = da / (da - db); out.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]) }
+    }
+    if (!out.length) return []
+  }
+  return close(out)
+}
+
+function close(p: Poly): Poly { const a = p[0], b = p[p.length - 1]; return Math.hypot(a[0] - b[0], a[1] - b[1]) < 1e-6 ? p : [...p, a] }
+function polyLen(p: Poly): number { let L = 0; for (let i = 1; i < p.length; i++) L += Math.hypot(p[i][0] - p[i - 1][0], p[i][1] - p[i - 1][1]); return L }
+function box(ps: Poly[]) {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity
+  for (const p of ps) for (const [x, y] of p) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y }
+  return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+function inPoly(p: Poly, x: number, y: number): boolean {
+  let c = false
+  for (let i = 0, j = p.length - 1; i < p.length; j = i++) if (p[i][1] > y !== p[j][1] > y && x < ((p[j][0] - p[i][0]) * (y - p[i][1])) / (p[j][1] - p[i][1]) + p[i][0]) c = !c
+  return c
+}
+function distPoly(p: Poly, x: number, y: number): number {
+  let best = Infinity
+  for (let i = 1; i < p.length; i++) {
+    const [ax, ay] = p[i - 1], dx = p[i][0] - ax, dy = p[i][1] - ay, l = dx * dx + dy * dy
+    const t = l ? Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / l)) : 0
+    best = Math.min(best, Math.hypot(x - ax - t * dx, y - ay - t * dy))
+  }
+  return best
+}
+
+/** Cells covered by the shapes. Solids are watertight: thin walls also claim every cell their outline crosses. */
+function raster(ps: Poly[], F: { x: number; y: number; w: number; h: number }, nx: number, ny: number, soft: boolean): number[] {
+  const cw = F.w / nx, ch = F.h / ny, hit = new Set<number>()
+  for (const p of ps) {
+    const b = box([p])
+    const i0 = Math.max(0, Math.floor((b.x - F.x) / cw)), i1 = Math.min(nx - 1, Math.floor((b.x + b.w - F.x) / cw))
+    const j0 = Math.max(0, Math.floor((b.y - F.y) / ch)), j1 = Math.min(ny - 1, Math.floor((b.y + b.h - F.y) / ch))
+    let n = 0
+    for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) if (inPoly(p, F.x + (i + 0.5) * cw, F.y + (j + 0.5) * ch)) { hit.add(j * nx + i); n++ }
+    const area = Math.abs(p.reduce((s, q, i) => { const r = p[(i + 1) % p.length]; return s + q[0] * r[1] - r[0] * q[1] }, 0)) / 2
+    const thin = (2 * area) / Math.max(1e-6, polyLen(p)) < Math.max(cw, ch) * 1.5
+    if ((thin && !soft) || !n) for (let i = 1; i < p.length; i++) {
+      const L = Math.hypot(p[i][0] - p[i - 1][0], p[i][1] - p[i - 1][1]), m = Math.ceil((L / Math.min(cw, ch)) * 2) + 1
+      for (let q = 0; q <= m; q++) {
+        const ci = Math.floor((p[i - 1][0] + ((p[i][0] - p[i - 1][0]) * q) / m - F.x) / cw), cj = Math.floor((p[i - 1][1] + ((p[i][1] - p[i - 1][1]) * q) / m - F.y) / ch)
+        if (ci >= 0 && cj >= 0 && ci < nx && cj < ny) hit.add(cj * nx + ci)
+      }
+    }
+  }
+  return [...hit]
+}
+
+/** Parts of a horizontal line that lie outside every object and text window. */
+function freeSpans(ps: Poly[], bs: ReturnType<typeof box>[], y: number, xa: number, xb: number, clear: { x: number; y: number; w: number; h: number }[]): Pt[] {
+  const cut: Pt[] = clear.filter((c) => y > c.y && y < c.y + c.h).map((c) => [c.x, c.x + c.w] as Pt)
+  ps.forEach((p, n) => {
+    if (y < bs[n].y || y > bs[n].y + bs[n].h) return
+    const xs: number[] = []
+    for (let i = 0, j = p.length - 1; i < p.length; j = i++) if (p[i][1] > y !== p[j][1] > y) xs.push(((p[j][0] - p[i][0]) * (y - p[i][1])) / (p[j][1] - p[i][1]) + p[i][0])
+    xs.sort((a, b) => a - b)
+    for (let i = 0; i + 1 < xs.length; i += 2) cut.push([xs[i], xs[i + 1]])
+  })
+  cut.sort((a, b) => a[0] - b[0])
+  const out: Pt[] = []
+  let x = xa
+  for (const [a, b] of cut) { if (a > x) out.push([x, Math.min(a, xb)]); x = Math.max(x, b); if (x >= xb) break }
+  if (x < xb) out.push([x, xb])
+  return out
+}
+
+/** One pen stroke per arrow: shaft, then the head (open, or filled with nested triangles). */
+function arrow(x: number, y: number, dx: number, dy: number, L: number, head: number, filled: boolean, pen: number): Poly {
+  const at = (a: number, b: number): Pt => [x + dx * a - dy * b, y + dy * a + dx * b]
+  const tip = L / 2, hw = head * 0.36
+  if (!filled) return [at(-L / 2, 0), at(tip, 0), at(tip - head, hw), at(tip, 0), at(tip - head, -hw)]
+  const P: Poly = [at(-L / 2, 0), at(tip - head, 0)]
+  for (let k = 0; k < 12; k++) {
+    const i = k * pen * 0.8, w = hw - i * 1.36, b = tip - head + i, e = tip - i * 2.9
+    if (w <= 0 || e <= b) { P.push(at((b + e) / 2, 0)); break }
+    P.push(at(b, w), at(e, 0), at(b, -w), at(b, w))
+  }
+  return P
+}
+
+/** Contour lines at a level (marching squares, joined into long strokes), in grid units. */
+function contour(G: Float32Array, M: Uint8Array, gx: number, gy: number, lv: number): Poly[] {
+  const S = gx + 1, pts = new Map<number, Pt>(), link = new Map<number, number[]>()
+  const join = (a: number, b: number) => { (link.get(a) ?? link.set(a, []).get(a)!).push(b); (link.get(b) ?? link.set(b, []).get(b)!).push(a) }
+  const edge = (i: number, j: number, hor: boolean) => { // id and point where the level crosses a grid edge
+    const a = j * S + i, b = hor ? a + 1 : a + S, id = a * 2 + (hor ? 0 : 1)
+    if (!pts.has(id)) { const t = (lv - G[a]) / (G[b] - G[a]); pts.set(id, hor ? [i + t, j] : [i, j + t]) }
+    return id
+  }
+  for (let j = 0; j < gy; j++) for (let i = 0; i < gx; i++) {
+    const a = j * S + i
+    if (M[a] || M[a + 1] || M[a + S] || M[a + S + 1]) continue
+    const A = G[a] > lv, Bb = G[a + 1] > lv, C = G[a + S + 1] > lv, D = G[a + S] > lv
+    const e: number[] = []
+    if (A !== Bb) e.push(edge(i, j, true))
+    if (Bb !== C) e.push(edge(i + 1, j, false))
+    if (C !== D) e.push(edge(i, j + 1, true))
+    if (D !== A) e.push(edge(i, j, false))
+    for (let k = 0; k + 1 < e.length; k += 2) join(e[k], e[k + 1])
+  }
+  const out: Poly[] = [], used = new Set<number>()
+  const walk = (start: number) => {
+    const P: Poly = [pts.get(start)!]
+    used.add(start)
+    let c = start
+    for (;;) {
+      const n = link.get(c)!.find((q) => !used.has(q))
+      if (n === undefined) { if (P.length > 3 && link.get(c)!.includes(start)) P.push(P[0]); break }
+      used.add(n); P.push(pts.get(n)!); c = n
+    }
+    if (P.length > 2) out.push(P)
+  }
+  for (const [k, l] of link) if (l.length === 1 && !used.has(k)) walk(k)
+  for (const k of link.keys()) if (!used.has(k)) walk(k)
+  return out
+}
+
+// ==================================================================== numbers and colours
+function niceStep(v: number): number { const e = Math.pow(10, Math.floor(Math.log10(v))), f = v / e; return (f < 1.5 ? 1 : f < 3.5 ? 2 : f < 7.5 ? 5 : 10) * e }
+function niceUp(v: number): number { const e = Math.pow(10, Math.floor(Math.log10(v))), f = v / e; return (f <= 1 ? 1 : f <= 1.5 ? 1.5 : f <= 2 ? 2 : f <= 3 ? 3 : f <= 5 ? 5 : f <= 7.5 ? 7.5 : 10) * e }
+function fmtT(t: number): string { return `${t.toFixed(1)} °C` }
+function fmtV(v: number): string { return `${v.toFixed(v < 1 ? 2 : 1)} m/s` }
+function fmtTime(t: number): string { return t < 120 ? `${Math.round(t)} s` : t < 7200 ? `${Math.round(t / 60)} min` : `${(t / 3600).toFixed(1)} h` }
+function hexRgb(h: string): [number, number, number] {
+  const v = h.length === 4 ? h.slice(1).split('').map((c) => c + c).join('') : h.slice(1, 7), n = parseInt(v, 16)
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255]
+}
+function rampAt(c: string[], t: number): string {
+  const f = Math.max(0, Math.min(1, t)) * (c.length - 1), i = Math.min(c.length - 2, Math.floor(f)), a = hexRgb(c[i]), b = hexRgb(c[i + 1])
+  return '#' + a.map((v, k) => Math.round(v + (b[k] - v) * (f - i)).toString(16).padStart(2, '0')).join('')
+}

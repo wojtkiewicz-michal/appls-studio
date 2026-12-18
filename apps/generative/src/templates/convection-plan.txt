@@ -1,0 +1,2180 @@
+// Convection plan · warm and cold air moving through a plan of connected rooms, seen from above: CFD colour field, arrows, scale bars
+// A floor plan of 3 to 500 rooms is packed to fill the sheet: few rooms sit with a wide margin, many rooms run almost to
+// the frame. Every room is a rectangle taken from a small catalogue of room types per function (kitchen, living room,
+// bedroom, children's room, bathroom), so the same rooms recur. Rooms are packed one by one, flat by flat, with a gap the
+// thickness of a wall between them: the outer edge steps in and out, and courtyards open where rooms are kept away from
+// a few evenly spread zones, so their outlines are the jagged result of the rooms around them. Walls read as gaps, rooms
+// connect through doorways, and the air fills every room as one continuous maze of colour, running under the furniture
+// and the people (seen from above: walking, lying on beds, sitting on sofas and at tables), drawn on top in white lines.
+// People are in about a third of the rooms (or follow a daily routine) and are small heat sources.
+// HEAT BALANCE: each room finds its own mean temperature from its outside walls and windows, draughts, ventilation with
+//   heat recovery, open windows, its neighbours, people, cooking, sun and heating, with the building's thermal mass; the
+//   air simulation (2D plan, incompressible, simplified) draws the pattern around it. "Day" runs three days of the same
+//   weather and shows one moment of the third. Outer walls are as thick as inner ones; doors and windows are holes.
+// OUTSIDE: one field of air round the whole building. The wind enters on the upwind edges, flows round the building and
+//   leaves downwind; open windows and doors trade air with it, so plumes merge, wrap round corners and fade to white.
+// RETROFIT: a share of dwellings, on one side or scattered, gets external insulation (zig-zag band), better windows,
+//   ventilation with heat recovery, underfloor heating and, optionally, secure night ventilation.
+// YEARS: "slit-scan" bands show the same building in different years of the warming record.
+// CLIMATE: the colour scale is pinned. Warming (NASA GISTEMP v4, 1880 to 2025, against the 1880 to 1900 average, or set by
+//   hand) raises the outdoor temperature, so the plan slides up the scale and finally off it.
+// MOTION (Animate › Motion): the air keeps moving. "Run through the years" moves the year marker, but the rooms keep the
+//   first frame's heat balance (re-wiring it to the record is an open point).
+// An illustration built on physics, not an engineering result. Furniture is indicative and kept clear of doorways.
+import { sketch, param } from 'appls'
+
+type Pt = [number, number]
+type Poly = Pt[]
+interface Item { fp: Poly; lines: Poly[]; solid: boolean; rad?: boolean }
+interface Spot { kind: 'lie' | 'sit' | 'dine' | 'desk' | 'stand' | 'walk'; p: Pt; q: Pt } // where a person can be, and the way they face
+interface Door { a: number; b: number; poly: Poly; ras: Poly; jambs: Poly[] }
+/** A window or front door in an outside wall: P + d·s runs along the room's outer edge, n points out. */
+interface Opening { room: number; e: number; kind: 'win' | 'door'; P: Pt; d: Pt; n: Pt; s0: number; s1: number; open: boolean; openable: boolean; az: number; ras: Poly; poly: Poly; depth: number }
+interface Room {
+  q: Poly; ins: Poly; ext: boolean[]; area: number; cx: number; cy: number; dead: boolean
+  fn: number; dw: number; kitchenette: boolean
+  doors: { e: number; t0: number; t1: number }[] // on the inset edge e, as shares of its length
+  items: Item[]; vent: { at: Pt; dir: Pt } | null; extract: Pt | null; heaters: { p: Poly; T: number; rate: number; kind: 'rad' | 'rail' | 'hob' | 'person' }[]; spots: Spot[]
+}
+
+// NASA GISTEMP v4 global annual mean anomaly, 1880 to 2025, hundredths of a degree against 1951 to 1980
+const REC0 = 1880
+const RECORD = [-17, -9, -11, -17, -28, -34, -32, -36, -18, -11, -36, -23, -28, -31, -31, -23, -12, -11, -28, -18, -9, -16, -28, -38, -47, -26, -22, -38, -42, -48, -43, -44, -36, -35, -16, -14, -36, -46, -30, -28, -27, -19, -28, -27, -27, -22, -11, -22, -20, -36, -16, -9, -16, -29, -13, -20, -15, -3, 0, -2, 12, 18, 6, 9, 20, 10, -7, -3, -11, -11, -18, -7, 1, 8, -13, -14, -19, 5, 6, 3, -2, 6, 3, 5, -20, -11, -6, -2, -8, 5, 3, -8, 1, 16, -7, -1, -10, 18, 7, 16, 26, 32, 14, 32, 16, 12, 18, 32, 39, 27, 45, 41, 22, 23, 31, 44, 33, 47, 61, 38, 40, 54, 63, 62, 54, 68, 64, 67, 55, 66, 73, 61, 65, 68, 75, 90, 101, 92, 85, 98, 101, 85, 89, 117, 128, 119]
+const BASE = RECORD.slice(0, 21).reduce((a, b) => a + b, 0) / 21
+const RECORD_C = RECORD.map((v) => (v - BASE) / 100) // °C above the 1880 to 1900 average
+const REC1 = REC0 + RECORD.length - 1
+
+const THEMES: { name: string; c: string[] }[] = [
+  { name: 'Own', c: ['#1d3b8f', '#3fb2d8', '#f4f0df', '#f2a541', '#c22f1f'] },
+  { name: 'CFD rainbow', c: ['#00008f', '#0030ff', '#00a4ff', '#22e6e0', '#7dff7a', '#e4f412', '#ffb000', '#ff4800', '#d80000', '#800000'] },
+  { name: 'Atelier', c: ['#2b2f93', '#3f74c4', '#6ccbe8', '#a9d9b0', '#fff100', '#f7a21b', '#e8481f', '#df1a22'] },
+  { name: 'Cold to warm', c: ['#143d7a', '#4f8fc4', '#b5d3e6', '#f4efe6', '#f3bd9a', '#d9603f', '#8c1526'] },
+  { name: 'Ember', c: ['#e9e4d8', '#f2cf9b', '#ee9a56', '#d85a36', '#9a2a35', '#43193a'] },
+]
+
+const KIT = 0, LIV = 1, BED = 2, CHI = 3, BAT = 4
+const FN_NAME = ['KITCHEN', 'LIVING', 'BEDROOM', 'CHILDREN', 'BATHROOM']
+const RAD_RATE = 0.03
+const SAME_NEXT_DOOR = [10, 4, 0.6, 0.3, 0] // cost of the same function in neighbouring dwellings, wall to wall
+
+export default sketch((s) => {
+  const t0 = Date.now()
+  const B = s.bounds
+  const rnd = () => s.random()
+  const time = s.time
+
+  // ================================================================ parameters
+  const view = Math.round(param('View · 0 colour + black arrows, 1 coloured arrows only, 2 colour only', 0, { min: 0, max: 2, step: 1 }))
+  const bySpeed = param('View · colour shows air speed (off = temperature)', false)
+
+  const nRooms = Math.round(param('Rooms · how many', 24, { min: 3, max: 500, step: 1 }))
+  const nTypes = Math.round(param('Rooms · types per function', 2, { min: 1, max: 4, step: 1 }))
+  const spread = param('Rooms · size spread between types', 0.7, { min: 0, max: 1, step: 0.01 })
+  const compact = param('Plan · compactness (low = more ragged edge)', 0.55, { min: 0, max: 1, step: 0.01 })
+  const labels = Math.round(param('Rooms · labels: 0 none, 1 name, 2 name and area', nRooms <= 40 ? 1 : 0, { min: 0, max: 2, step: 1 }))
+  const bufFew = param('Building · gap to the frame with 3 rooms (share of the frame)', 0.16, { min: 0, max: 0.4, step: 0.005 })
+  const bufMany = param('Building · gap to the frame with 500 rooms (share of the frame)', 0.012, { min: 0, max: 0.4, step: 0.002 })
+  const nCourt = Math.round(param('Courtyards · how many', Math.round(nRooms / 35), { min: 0, max: 40, step: 1 }))
+  const courtSize = param('Courtyards · size (in average rooms)', 3, { min: 0.5, max: 20, step: 0.1 })
+  const courtLobes = Math.round(param('Courtyards · lobes (1 = round, more = organic)', 3, { min: 1, max: 6, step: 1 }))
+
+  const wallT = param('Walls · thickness', 0.36, { min: 0.1, max: 1.2, step: 0.01, unit: 'm' })
+  const modM = param('Plan · grid module (rooms snap to it)', 0.6, { min: 0.3, max: 1.5, step: 0.05, unit: 'm' })
+  const wallLine = param('Walls · thin line around the walls', true)
+  const wallC = param('Walls · line colour', '#ffffff')
+  const wallLW = param('Walls · line width', Math.max(0.08, Math.round(B.w / 160) / 20), { min: 0.03, max: 1, step: 0.01, unit: 'mm' })
+  const doorW = param('Doors · width', 0.9, { min: 0.6, max: 2, step: 0.05, unit: 'm' })
+  const loops = param('Doors · extra doors (loops in the maze)', 0.15, { min: 0, max: 1, step: 0.01 })
+  const furn = Math.round(param('Furniture · 0 off, 1 dashed lines, 2 continuous lines, 3 white cut-outs that block the air', 2, { min: 0, max: 3, step: 1 }))
+  const dashM = param('Furniture · dash length (dashed)', 0.12, { min: 0.02, max: 0.6, step: 0.01, unit: 'm' })
+  const furnGap = param('Furniture · gap from the walls', 0.08, { min: 0, max: 0.5, step: 0.01, unit: 'm' })
+  const shareP = param('People · share of rooms with someone in', 0.35, { min: 0, max: 1, step: 0.01 })
+  const crowd = param('People · how many in an occupied room (average)', 1.4, { min: 1, max: 4, step: 0.05 })
+  const peopleWarm = param('People · give off heat', true)
+  const planC = param('Plan · line colour (furniture, people, vents, labels)', '#ffffff')
+  const planW = param('Plan · line width', Math.max(0.2, Math.round(B.w / 90) / 20), { min: 0.05, max: 1.5, step: 0.05, unit: 'mm' })
+  const showVents = param('Ventilation · show vents', true)
+
+  const airBase = param('Heat · thermostat (indoor temperature when the balance is off)', 20, { min: 10, max: 30, step: 0.5, unit: '°C' })
+  const outBase = param('Air · outdoor temperature (steady state)', 5, { min: -20, max: 40, step: 0.5, unit: '°C' })
+  const balanceOn = param('Balance · each room finds its own temperature (off = all held at the thermostat)', true)
+  const massK = param('Balance · thermal mass of the building', 110, { min: 20, max: 300, step: 5, unit: 'kJ/m²K' })
+  const infil = param('Balance · draughts (air changes per hour)', 0.5, { min: 0, max: 3, step: 0.05 })
+  const ach = param('Ventilation · mechanical air changes per hour', 0.5, { min: 0, max: 3, step: 0.05 })
+  const dayOn = param('Day · run a whole day (off = steady state)', false)
+  const hourT = param('Day · time of day', 15, { min: 0, max: 24, step: 0.25, unit: 'h' })
+  const dayHi = param('Day · outdoor high (around 15:00)', 34, { min: -10, max: 48, step: 0.5, unit: '°C' })
+  const dayLo = param('Day · outdoor low (around 05:00)', 19, { min: -20, max: 35, step: 0.5, unit: '°C' })
+  const sunK = param('Day · sunshine (0 = overcast)', 1, { min: 0, max: 1, step: 0.05 })
+  const routine = param('Day · people follow a daily routine', true)
+  const winSpace = param('Openings · one window for every (0 = no windows)', 3.2, { min: 0, max: 12, step: 0.1, unit: 'm' })
+  const winW = param('Openings · window width', 1.2, { min: 0.5, max: 3, step: 0.05, unit: 'm' })
+  const winRule = Math.round(param('Openings · windows open: 0 shut, 1 when it cools the room, 2 always, 3 at night', 1, { min: 0, max: 3, step: 1 }))
+  const winShare = param('Openings · share of windows that can open', 0.7, { min: 0, max: 1, step: 0.01 })
+  const frontDoors = param('Openings · a front door in an outside wall of each dwelling', true)
+  const doorOpen = param('Openings · share of front doors opened like the windows', 0.3, { min: 0, max: 1, step: 0.01 })
+  const windFrom = param('Outside · wind from (0 = north, 90 = east)', 225, { min: 0, max: 359, step: 1, unit: '°' })
+  const windV = param('Outside · wind speed (0 = calm)', 2, { min: 0, max: 10, step: 0.1, unit: 'm/s' })
+  const spillM = param('Outside · how far plumes carry before they mix away', 3, { min: 0.5, max: 10, step: 0.1, unit: 'm' })
+  const retroShare = param('Retrofit · share of dwellings', 0, { min: 0, max: 1, step: 0.01 })
+  const retroSplit = param('Retrofit · on one side of the building (off = scattered)', true)
+  const insulT = param('Retrofit · external insulation', 0.15, { min: 0.05, max: 0.4, step: 0.01, unit: 'm' })
+  const purge = param('Retrofit · with secure night ventilation (all windows open wide at night)', true)
+  const showLoops = param('Retrofit · show underfloor heating loops', true)
+  const showDucts = param('Retrofit · show ventilation unit and ducts', true)
+  const slits = Math.round(param('Years · slit-scan bands across the sheet (0 = off)', 0, { min: 0, max: 40, step: 1 }))
+  const insul = param('Walls · insulation (0 = none, 1 = perfect)', 0.55, { min: 0, max: 1, step: 0.01 })
+  const recovery = param('Ventilation · heat recovery', 0.75, { min: 0, max: 0.95, step: 0.01 })
+  const jetV = param('Ventilation · supply air speed', 1.2, { min: 0.2, max: 4, step: 0.05, unit: 'm/s' })
+  const radMode = Math.round(param('Heat · radiators: 0 off, 1 when it is cold outside, 2 always', 1, { min: 0, max: 2, step: 1 }))
+  const radT = param('Heat · radiator temperature', 45, { min: 25, max: 75, step: 1, unit: '°C' })
+  const cook = param('Heat · cooking', true)
+  const swirl = param('Air · turbulence', 0.2, { min: 0, max: 1, step: 0.01 })
+  const runFor = param('Air · how long it has been moving (turnovers)', 4, { min: 0.5, max: 20, step: 0.5 })
+  const average = param('Air · steady average (off = one instant, more eddies)', true)
+  const effort = param('Air · simulation effort (higher = finer, slower)', 1, { min: 0.3, max: 3, step: 0.05 })
+
+  const fromRecord = param('Climate · warming from the NASA record (off = set by hand)', true)
+  const year = Math.round(param('Climate · year', REC1, { min: REC0, max: REC1, step: 1 }))
+  const byHand = param('Climate · warming by hand', 3, { min: 0, max: 12, step: 0.1, unit: '°C' })
+  const exaggerate = param('Climate · exaggerate warming (1 = true)', 1, { min: 0, max: 8, step: 0.1 })
+  const beyond = param('Climate · heat beyond the scale leaves bare paper', false)
+  const stripes = param('Climate · record along the bottom edge', true)
+
+  const motionRate = param('Motion · air speed (1 = about one room turnover in 10 s)', 1, { min: 0.1, max: 6, step: 0.1 })
+  const runYears = param('Motion · run through the years', true)
+  const yearsIn = param('Motion · 1880 to 2025 in', 25, { min: 5, max: 120, step: 1, unit: 's' })
+
+  const contrast = param('Colour · contrast (1 = full, lower = softer and closer together)', 0.55, { min: 0.05, max: 1, step: 0.01 })
+  const themeI = Math.round(param('Colour · 0 own, 1 CFD rainbow, 2 atelier, 3 cold to warm, 4 ember', 1, { min: 0, max: THEMES.length - 1, step: 1 }))
+  const theme = THEMES[themeI] ?? THEMES[1]
+  const ramp = soften(themeI === 0 ? theme.c.map((c, i) => param(`Colour · own ${i + 1}${i === 0 ? ' (coldest)' : i === 4 ? ' (warmest)' : ''}`, c)) : theme.c, contrast)
+  const autoScale = param('Colour · fit the scale to the scene (off = pinned)', false)
+  const cLo = param('Colour · scale from', 13, { min: -30, max: 60, step: 0.5, unit: '°C' })
+  const cHi = param('Colour · scale to', 31, { min: -30, max: 60, step: 0.5, unit: '°C' })
+  const solid = param('Colour · solid tone for print (off = spaced lines for pens)', true)
+  const steps = solid ? Math.round(param('Colour · steps, print', 48, { min: 4, max: 64, step: 1 })) : Math.round(param('Colour · pens, plot', 7, { min: 2, max: 16, step: 1 }))
+  const gapP = solid ? param('Colour · line spacing, print', 0.6, { min: 0.2, max: 4, step: 0.05, unit: 'mm' }) : param('Colour · line spacing, plot', 1.2, { min: 0.3, max: 8, step: 0.05, unit: 'mm' })
+  const penW = param('Colour · pen width, plot', 0.4, { min: 0.1, max: 2, step: 0.05, unit: 'mm' })
+  const blend = param('Colour · blend neighbouring steps (0 = hard bands)', 1, { min: 0, max: 1, step: 0.05 })
+  const smooth = Math.round(param('Colour · smoothing (passes)', 4, { min: 0, max: 30, step: 1 }))
+
+  const perRoom = param('Arrows · across an average room', 5, { min: 1, max: 20, step: 0.5 })
+  const minGrid = param('Arrows · closest spacing', 2.5, { min: 1, max: 20, step: 0.1, unit: 'mm' })
+  const longest = param('Arrows · longest (share of the grid)', 1.4, { min: 0.2, max: 5, step: 0.05 })
+  const shortest = param('Arrows · shortest (still air)', 0.25, { min: 0, max: 1, step: 0.01 })
+  const evenness = param('Arrows · lift slow air (1 = true to speed, lower shows weak currents)', 0.5, { min: 0.1, max: 1.5, step: 0.05 })
+  const headS = param('Arrows · head size', 0.34, { min: 0.05, max: 1, step: 0.01 })
+  const filled = param('Arrows · filled heads', true)
+  const arrowW = param('Arrows · line width', Math.max(0.2, Math.round(B.w / 70) / 20), { min: 0.1, max: 2, step: 0.05, unit: 'mm' })
+  const arrowC = param('Arrows · colour (when over the field)', '#ffffff')
+
+  const axes = param('Sheet · scale bars along all edges', true)
+  const legend = Math.round(param('Sheet · legend: 0 none, 1 right, 2 below', 1, { min: 0, max: 2, step: 1 }))
+  const nProbe = Math.round(param('Sheet · probes (read temperature and speed at a point)', 0, { min: 0, max: 4, step: 1 }))
+  const caption = param('Sheet · caption with conditions', true)
+  const tx = param('Sheet · text height', Math.max(1.4, Math.round(B.w / 17) / 10), { min: 1, max: 12, step: 0.1, unit: 'mm' })
+  const lineC = param('Sheet · line and text colour', '#111111')
+  const lineW = param('Sheet · line width', Math.max(0.15, Math.round(B.w / 100) / 20), { min: 0.05, max: 1.5, step: 0.05, unit: 'mm' })
+
+  // ================================================================ sheet layout
+  const ax = axes ? tx * 5.2 : 0
+  const legW = legend === 1 ? tx * 9 : 0
+  const F = { x: B.x + ax, y: B.y + (axes ? tx * 3.6 : 0), w: 0, h: 0 }
+  F.w = B.w - ax * 2 - legW
+  const recH = stripes ? tx * 8 : 0, legH = legend === 2 ? tx * 6.5 : 0, capH = caption ? tx * 3 : 0
+  F.h = B.h - (F.y - B.y) - (axes ? tx * 3.6 : 0) - recH - legH - capH
+
+  // ================================================================ warming
+  const recAt = (y: number) => {
+    const f = Math.max(0, Math.min(RECORD_C.length - 1, y - REC0)), i = Math.min(RECORD_C.length - 2, Math.floor(f))
+    return RECORD_C[i] + (RECORD_C[i + 1] - RECORD_C[i]) * (f - i)
+  }
+  const playing = s.motion && fromRecord && runYears
+  const yearAt = (t: number) => (playing ? REC0 + (REC1 - REC0) * Math.min(1, t / yearsIn) : year)
+  const warmAt = (t: number) => (fromRecord ? recAt(yearAt(t)) : byHand) * exaggerate
+  const yearNow = yearAt(time), warm = warmAt(time)
+  // outdoor air, fresh air after heat recovery, inner surface of outside walls
+  const radOn = radMode === 2 || (radMode === 1 && (dayOn ? (dayHi + dayLo) / 2 : outBase) + warm < 15)
+
+  // ================================================================ plan: rooms and courtyards fill the building
+  const tFill = Math.max(0, Math.min(1, Math.log(nRooms / 3) / Math.log(500 / 3)))
+  const buf = (bufFew + (bufMany - bufFew) * tFill) * Math.min(F.w, F.h)
+  const G = { x: F.x + buf, y: F.y + buf, w: F.w - 2 * buf, h: F.h - 2 * buf }
+  // ---------------------------------------------------------------- room types: a few sizes per function, snapped to 15 cm
+  const RANGES = [[2.7, 3.6, 3.3, 4.5], [3.6, 4.8, 4.2, 5.7], [3.0, 3.6, 3.3, 4.2], [2.7, 3.0, 3.0, 3.9], [1.8, 2.4, 2.1, 3.0]] // w from-to, d from-to (m)
+  const snap = (v: number) => Math.round(v / 0.15) * 0.15
+  const types = RANGES.map(([w0, w1, d0, d1]) => Array.from({ length: nTypes }, (_, k) => {
+    const f = clamp(0.5 + ((nTypes === 1 ? 0.5 : k / (nTypes - 1)) - 0.5) * spread + (rnd() - 0.5) * 0.2 * spread, 0, 1)
+    const g = clamp(f + (rnd() - 0.5) * 0.4 * spread, 0, 1)
+    return { w: snap(w0 + (w1 - w0) * f), d: snap(d0 + (d1 - d0) * g) }
+  }))
+  // ---------------------------------------------------------------- flats of three to seven rooms, each a sensible mix
+  const sizesDw: number[] = []
+  for (let left = nRooms; left > 0;) {
+    let m = left <= 7 ? left : [4, 5, 5, 6, 6, 7][Math.floor(rnd() * 6)]
+    if (left - m > 0 && left - m < 3) m = left - 3 >= 3 ? left - 3 : left
+    sizesDw.push(m); left -= m
+  }
+  const ORDER = [LIV, KIT, BED, CHI, BAT] // placement order inside a flat: living room first, bathrooms last
+  const queue: { fn: number; dw: number; w: number; d: number; first: boolean; kitchenette: boolean }[] = []
+  sizesDw.forEach((m, d) => {
+    const fns = mix(m, rnd).sort((a, b) => ORDER.indexOf(a) - ORDER.indexOf(b))
+    fns.forEach((fn, k) => { const ty = types[fn][Math.floor(rnd() * nTypes)]; queue.push({ fn, dw: d, w: ty.w, d: ty.d, first: k === 0, kitchenette: fn === LIV && !fns.includes(KIT) }) })
+  })
+  // ---------------------------------------------------------------- packing on a planning grid: each room covers whole
+  // modules, its walls take half a wall in from the module lines, so rooms side by side are exactly a wall apart
+  const T = wallT, M = Math.max(modM, T + 0.05)
+  const cellsOf = (v: number) => Math.max(2, Math.round((v + T) / M))
+  const needC = Math.ceil((doorW + 0.24 + T) / M)
+  type PR = { i0: number; j0: number; i1: number; j1: number; fn: number; dw: number; kitchenette: boolean; closed: boolean }
+  const totalC = queue.reduce((a, q) => a + cellsOf(q.w) * cellsOf(q.d), 0)
+  const K = Math.min(nCourt, Math.floor(nRooms / 5))
+  const courtC = (courtSize * totalC) / nRooms, aspect = G.w / G.h
+  const Cest = totalC / 0.85 + K * courtC
+  const Ex = Math.sqrt(Cest * aspect) / 2, Ey = Math.sqrt(Cest / aspect) / 2 // half extents, in modules
+  const GW = Math.ceil(Ex * 2.6) * 2 + 40, GH = Math.ceil(Ey * 2.6) * 2 + 40, ci = GW / 2, cj = GH / 2
+  const occ = new Int32Array(GW * GH).fill(-1) // -1 free, -2 courtyard, else room
+  if (K > 0) { // courtyards: zones kept free of rooms on an even grid, each a few overlapping circles
+    const cols = Math.max(1, Math.min(K, Math.round(Math.sqrt(K * aspect)))), rows = Math.ceil(K / cols)
+    let placedK = 0
+    for (let rr = 0; rr < rows; rr++) {
+      const inRow = Math.min(cols, K - placedK)
+      for (let c = 0; c < inRow; c++) {
+        const cx = -Ex * 0.6 + (Ex * 1.2 * (c + 0.5)) / inRow + (rnd() - 0.5) * (Ex / inRow) * 0.35
+        const cy = -Ey * 0.6 + (Ey * 1.2 * (rr + 0.5)) / rows + (rnd() - 0.5) * (Ey / rows) * 0.35
+        const r0 = Math.sqrt(courtC / Math.PI) / Math.sqrt(1 + 0.45 * (courtLobes - 1))
+        const lobes: { x: number; y: number; r: number }[] = []
+        for (let l = 0; l < courtLobes; l++) { const a = rnd() * Math.PI * 2, d = l ? r0 * (0.55 + 0.4 * rnd()) : 0; lobes.push({ x: cx + Math.cos(a) * d, y: cy + Math.sin(a) * d, r: r0 * (l ? 0.55 + 0.45 * rnd() : 1) }) }
+        for (const lb of lobes) for (let j = Math.floor(lb.y - lb.r); j <= Math.ceil(lb.y + lb.r); j++) for (let i = Math.floor(lb.x - lb.r); i <= Math.ceil(lb.x + lb.r); i++)
+          if ((i + 0.5 - lb.x) ** 2 + (j + 0.5 - lb.y) ** 2 < lb.r * lb.r) { const gi = i + ci, gj = j + cj; if (gi >= 0 && gj >= 0 && gi < GW && gj < GH) occ[gj * GW + gi] = -2 }
+        placedK++
+      }
+    }
+  }
+  const placed: PR[] = []
+  const metric = (i: number, j: number) => Math.pow((Math.abs(i - ci) / Ex) ** 4 + (Math.abs(j - cj) / Ey) ** 4, 0.25)
+  const isFree = (i0: number, j0: number, a: number, b: number) => {
+    if (i0 < 4 || j0 < 4 || i0 + a >= GW - 4 || j0 + b >= GH - 4) return false
+    for (let j = j0; j < j0 + b; j++) for (let i = i0; i < i0 + a; i++) if (occ[j * GW + i] !== -1) return false
+    return true
+  }
+  const touch = new Map<number, number>()
+  // free slots narrower than a room (1 to 3 modules) between a candidate and its neighbours are wasted: count them
+  const sliver = (i0: number, j0: number, a: number, b: number) => {
+    let bad = 0
+    const look = (i: number, j: number, di: number, dj: number) => {
+      if (occ[j * GW + i] !== -1) return
+      for (let d = 1; d <= 3; d++) { const o = occ[(j + dj * d) * GW + i + di * d]; if (o !== -1) { if (o >= 0) bad += 4 - d; return } }
+    }
+    for (let j = j0; j < j0 + b; j++) { look(i0 - 1, j, -1, 0); look(i0 + a, j, 1, 0) }
+    for (let i = i0; i < i0 + a; i++) { look(i, j0 - 1, 0, -1); look(i, j0 + b, 0, 1) }
+    return bad
+  }
+  const perimeter = (i0: number, j0: number, a: number, b: number) => { // touching cells per room; courtyard edge counted as -2
+    touch.clear()
+    const add = (i: number, j: number) => { const o = occ[j * GW + i]; if (o >= 0 || o === -2) touch.set(o, (touch.get(o) ?? 0) + 1) }
+    for (let j = j0; j < j0 + b; j++) { add(i0 - 1, j); add(i0 + a, j) }
+    for (let i = i0; i < i0 + a; i++) { add(i, j0 - 1); add(i, j0 + b) }
+  }
+  const wMetric = 6 + 26 * compact, wRand = 0.5 + 4 * (1 - compact)
+  let skipped = 0
+  for (const q of queue) {
+    const A0 = cellsOf(q.w), B0 = cellsOf(q.d)
+    if (!placed.length) {
+      const i0 = Math.round(ci - A0 / 2), j0 = Math.round(cj - B0 / 2)
+      placed.push({ i0, j0, i1: i0 + A0, j1: j0 + B0, fn: q.fn, dw: q.dw, kitchenette: q.kitchenette, closed: false })
+      for (let j = j0; j < j0 + B0; j++) for (let i = i0; i < i0 + A0; i++) occ[j * GW + i] = 0
+      continue
+    }
+    const all = placed.map((_, i) => i), own = all.filter((i) => placed[i].dw === q.dw)
+    const tiers: number[][] = q.first ? [all.filter((i) => !placed[i].closed).sort((a, b) => metric((placed[a].i0 + placed[a].i1) / 2, (placed[a].j0 + placed[a].j1) / 2) - metric((placed[b].i0 + placed[b].i1) / 2, (placed[b].j0 + placed[b].j1) / 2)).slice(0, 50)]
+      : [own.filter((i) => (q.fn === KIT ? placed[i].fn === LIV : q.fn === BAT ? placed[i].fn !== KIT && placed[i].fn !== BAT : placed[i].fn !== BAT)), own, all]
+    let best: { i0: number; j0: number; a: number; b: number; s: number } | null = null
+    for (const anchors of tiers) {
+      for (const ai of anchors) {
+        const P = placed[ai]
+        let found = false
+        for (const [a, b] of A0 === B0 ? [[A0, B0]] : [[A0, B0], [B0, A0]]) for (let side = 0; side < 4; side++) {
+          const vert = side < 2
+          const from = vert ? P.j0 - b + needC : P.i0 - a + needC, to = vert ? P.j1 - needC : P.i1 - needC
+          for (let o = from; o <= to; o++) {
+            const i0 = side === 0 ? P.i1 : side === 1 ? P.i0 - a : o, j0 = side === 2 ? P.j1 : side === 3 ? P.j0 - b : o
+            if (!isFree(i0, j0, a, b)) continue
+            found = true
+            perimeter(i0, j0, a, b)
+            let s = -wMetric * metric(i0 + a / 2, j0 + b / 2) + rnd() * wRand - 0.45 * sliver(i0, j0, a, b)
+            for (const [id, n] of touch) {
+              if (id === -2) { s += 0.6 * n; continue }
+              s += n
+              const p2 = placed[id]
+              if (p2.dw !== q.dw && p2.fn === q.fn) s -= SAME_NEXT_DOOR[q.fn] * 0.8
+              if (p2.dw !== q.dw && ((p2.fn === KIT && (q.fn === BED || q.fn === CHI)) || (q.fn === KIT && (p2.fn === BED || p2.fn === CHI)))) s -= 1.5
+            }
+            if (!best || s > best.s) best = { i0, j0, a, b, s }
+          }
+        }
+        if (!found && q.first) placed[ai].closed = true
+      }
+      if (best) break
+    }
+    if (!best) { skipped++; continue }
+    const id = placed.length
+    placed.push({ i0: best.i0, j0: best.j0, i1: best.i0 + best.a, j1: best.j0 + best.b, fn: q.fn, dw: q.dw, kitchenette: q.kitchenette, closed: false })
+    for (let j = best.j0; j < best.j0 + best.b; j++) for (let i = best.i0; i < best.i0 + best.a; i++) occ[j * GW + i] = id
+  }
+  // ---------------------------------------------------------------- onto the sheet: fit the plan in the frame, less its gap
+  let bi0 = Infinity, bj0 = Infinity, bi1 = -Infinity, bj1 = -Infinity
+  for (const p of placed) { bi0 = Math.min(bi0, p.i0); bj0 = Math.min(bj0, p.j0); bi1 = Math.max(bi1, p.i1); bj1 = Math.max(bj1, p.j1) }
+  const mm = Math.min(G.w / ((bi1 - bi0) * M), G.h / ((bj1 - bj0) * M)) // sheet mm per metre
+  const ox = G.x + (G.w - (bi1 - bi0) * M * mm) / 2, oy = G.y + (G.h - (bj1 - bj0) * M * mm) / 2
+  const roomsQ: Poly[] = placed.map((p) => {
+    const x0 = ox + (p.i0 - bi0) * M * mm, y0 = oy + (p.j0 - bj0) * M * mm, x1 = ox + (p.i1 - bi0) * M * mm, y1 = oy + (p.j1 - bj0) * M * mm
+    return [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+  })
+  const R = roomsQ.length
+  const gIn = T * mm, gOut = gIn / 2
+  const doorMm = doorW * mm, clr = 0.12 * mm + gOut
+
+  // ---------------------------------------------------------------- shared walls
+  const shared: { i: number; j: number; ei: number; ej: number; s0: number; s1: number }[] = []
+  const sharedLen = roomsQ.map(() => [0, 0, 0, 0])
+  const bb = roomsQ.map((q) => box([q]))
+  const eps = 1e-3
+  for (let i = 0; i < R; i++) for (let j = i + 1; j < R; j++) {
+    const a = bb[i], b = bb[j]
+    if (a.x > b.x + b.w + eps || b.x > a.x + a.w + eps || a.y > b.y + b.h + eps || b.y > a.y + a.h + eps) continue
+    for (let ei = 0; ei < 4; ei++) {
+      const P = roomsQ[i][ei], Q = roomsQ[i][(ei + 1) % 4], L = Math.hypot(Q[0] - P[0], Q[1] - P[1])
+      if (L < eps) continue
+      const dx = (Q[0] - P[0]) / L, dy = (Q[1] - P[1]) / L
+      for (let ej = 0; ej < 4; ej++) {
+        const U = roomsQ[j][ej], V = roomsQ[j][(ej + 1) % 4]
+        if (Math.abs((U[0] - P[0]) * dy - (U[1] - P[1]) * dx) > eps || Math.abs((V[0] - P[0]) * dy - (V[1] - P[1]) * dx) > eps) continue
+        const su = (U[0] - P[0]) * dx + (U[1] - P[1]) * dy, sv = (V[0] - P[0]) * dx + (V[1] - P[1]) * dy
+        const s0 = Math.max(0, Math.min(su, sv)), s1 = Math.min(L, Math.max(su, sv))
+        if (s1 - s0 < eps * 10) continue
+        shared.push({ i, j, ei, ej, s0, s1 })
+        sharedLen[i][ei] += s1 - s0; sharedLen[j][ej] += s1 - s0
+      }
+    }
+  }
+  const rooms: Room[] = roomsQ.map((q, i) => {
+    const ext = [0, 1, 2, 3].map((e2) => sharedLen[i][e2] < 0.5 * dist(q[e2], q[(e2 + 1) % 4]))
+    const ins = insetQuad(q, [gOut, gOut, gOut, gOut]) ?? q
+    const c = centroid(ins)
+    return { q, ins, ext, area: quadArea(ins) / (mm * mm), cx: c[0], cy: c[1], dead: false,
+      fn: placed[i].fn, dw: placed[i].dw, kitchenette: placed[i].kitchenette, doors: [], items: [], vent: null, extract: null, heaters: [], spots: [] }
+  })
+  const meanArea = rooms.reduce((a, r) => a + r.area * mm * mm, 0) / Math.max(1, R)
+  const live = rooms.map((_, i) => i)
+  const dw = rooms.map((r) => r.dw)
+  const nbAny: number[][] = rooms.map(() => [])
+  const canDoor = (sh: typeof shared[0]) => sh.s1 - sh.s0 >= doorMm + 2 * clr
+  for (const sh of shared) if (!nbAny[sh.i].includes(sh.j)) { nbAny[sh.i].push(sh.j); nbAny[sh.j].push(sh.i) }
+  const groups = new Map<number, number[]>()
+  for (const i of live) { const g = groups.get(dw[i]) ?? []; g.push(i); groups.set(dw[i], g) }
+  let clashes = 0
+  for (const i of live) for (const j of nbAny[i]) if (i < j && dw[i] !== dw[j] && rooms[i].fn === KIT && rooms[j].fn === KIT) clashes++
+
+  // ---------------------------------------------------------------- doors: one connected maze, bathrooms off a single door
+  const parent = rooms.map((_, i) => i)
+  const find = (i: number): number => (parent[i] === i ? i : (parent[i] = find(parent[i])))
+  const cand = shared.filter(canDoor).map((sh) => {
+    const fi = rooms[sh.i].fn, fj = rooms[sh.j].fn, same = dw[sh.i] === dw[sh.j]
+    let w = (same ? 1 : 6) + s.random() * 0.6
+    if (same && (fi === LIV || fj === LIV)) w -= 0.4
+    if (same && ((fi === KIT && fj === LIV) || (fi === LIV && fj === KIT))) w -= 0.5
+    if (fi === BAT || fj === BAT) w += (fi === KIT || fj === KIT ? 3 : 0) + (same ? 0 : 20)
+    return { sh, w, bath: fi === BAT || fj === BAT, same, used: false }
+  }).sort((a, b) => a.w - b.w)
+  const doors: Door[] = []
+  const addDoor = (c: typeof cand[0]) => {
+    const { sh } = c
+    c.used = true
+    parent[find(sh.i)] = find(sh.j)
+    const lo = sh.s0 + clr + doorMm / 2, hi = sh.s1 - clr - doorMm / 2
+    const r = s.random()
+    const mid = r < 0.35 ? lo + (hi - lo) * s.random() * 0.15 : r < 0.7 ? hi - (hi - lo) * s.random() * 0.15 : lo + (hi - lo) * s.random()
+    const A = rooms[sh.i], Bm = rooms[sh.j]
+    const P = A.q[sh.ei], Q = A.q[(sh.ei + 1) % 4], L = dist(P, Q)
+    const d: Pt = [(Q[0] - P[0]) / L, (Q[1] - P[1]) / L]
+    let n: Pt = [-d[1], d[0]]
+    if ((A.cx - P[0]) * n[0] + (A.cy - P[1]) * n[1] < 0) n = [-n[0], -n[1]]
+    const da = A.ext[sh.ei] ? gOut : gIn / 2, db = Bm.ext[sh.ej] ? gOut : gIn / 2
+    const at = (along: number, off: number): Pt => [P[0] + d[0] * along + n[0] * off, P[1] + d[1] * along + n[1] * off]
+    const w2 = doorMm / 2, e = 0.03
+    const rw = Math.max(w2, 0.85 * cs0), rd = 1.2 * cs0
+    doors.push({
+      a: sh.i, b: sh.j,
+      poly: [at(mid - w2, da + e), at(mid + w2, da + e), at(mid + w2, -db - e), at(mid - w2, -db - e), at(mid - w2, da + e)],
+      ras: [at(mid - rw, da + rd), at(mid + rw, da + rd), at(mid + rw, -db - rd), at(mid - rw, -db - rd), at(mid - rw, da + rd)],
+      jambs: [[at(mid - w2, da), at(mid - w2, -db)], [at(mid + w2, da), at(mid + w2, -db)]],
+    })
+    for (const [room, e2, pa, pb] of [[A, sh.ei, at(mid - w2, da), at(mid + w2, da)], [Bm, sh.ej, at(mid - w2, -db), at(mid + w2, -db)]] as [Room, number, Pt, Pt][]) {
+      const U = room.ins[e2], V = room.ins[(e2 + 1) % 4], l2 = dist(U, V) ** 2
+      const tA = ((pa[0] - U[0]) * (V[0] - U[0]) + (pa[1] - U[1]) * (V[1] - U[1])) / l2, tB = ((pb[0] - U[0]) * (V[0] - U[0]) + (pb[1] - U[1]) * (V[1] - U[1])) / l2
+      room.doors.push({ e: e2, t0: Math.min(tA, tB), t1: Math.max(tA, tB) })
+    }
+  }
+  // the cell size of the simulation is needed for door rasters; work it out first
+  const fillA = live.reduce((a, i) => a + rooms[i].area * mm * mm, 0)
+  const stepsFor = (C: number) => runFor * 2.2 * Math.sqrt((C * fillA) / (F.w * F.h) / Math.max(1, live.length))
+  let C = 260000
+  while (C > 8000 && C * stepsFor(C) > 2.0e7 * effort) C *= 0.92
+  let cs0 = Math.sqrt((F.w * F.h) / C)
+  cs0 = Math.max(0.2, Math.min(cs0, doorMm / 2.6))
+  for (const c of cand) if (!c.bath && find(c.sh.i) !== find(c.sh.j)) addDoor(c)
+  for (const i of live) if (rooms[i].fn === BAT && find(i) === i && !doors.some((d) => d.a === i || d.b === i)) {
+    const c = cand.find((c) => !c.used && (c.sh.i === i || c.sh.j === i))
+    if (c) addDoor(c)
+  }
+  for (const c of cand) if (!c.used && find(c.sh.i) !== find(c.sh.j)) addDoor(c)
+  for (const c of cand) if (!c.used && !c.bath && s.random() < loops * (c.same ? 1 : 0.3)) {
+    const near = doors.some((d) => (d.a === c.sh.i && d.b === c.sh.j) || (d.a === c.sh.j && d.b === c.sh.i))
+    if (!near) addDoor(c)
+  }
+  const comps = new Set(live.map(find)).size
+
+  // ---------------------------------------------------------------- retrofit: some dwellings, on one side or scattered
+  const dwIds = [...groups.keys()]
+  const dwX = (g: number) => { const m = groups.get(g)!; return m.reduce((a, i) => a + rooms[i].cx, 0) / m.length }
+  const dwOrder = retroSplit ? dwIds.slice().sort((a, b) => dwX(a) - dwX(b)) : dwIds.map((g) => ({ g, k: rnd() })).sort((a, b) => a.k - b.k).map((o) => o.g)
+  const retroDw = new Set(dwOrder.slice(0, Math.round(retroShare * dwIds.length)))
+  const isRetro = (i: number) => retroDw.has(dw[i])
+  const insMm = insulT * mm
+
+  // ---------------------------------------------------------------- openings in outside walls: front doors, then windows
+  const nearRooms = rooms.map((_, i) => rooms.map((_, j) => j).filter((j) => j !== i && bb[j].x <= bb[i].x + bb[i].w + 0.1 && bb[i].x <= bb[j].x + bb[j].w + 0.1 && bb[j].y <= bb[i].y + bb[i].h + 0.1 && bb[i].y <= bb[j].y + bb[j].h + 0.1))
+  const edgeOf = (i: number, e: number) => {
+    const q = rooms[i].q, P = q[e], Q = q[(e + 1) % 4], L = dist(P, Q), d: Pt = [(Q[0] - P[0]) / L, (Q[1] - P[1]) / L]
+    let n: Pt = [-d[1], d[0]]
+    if ((rooms[i].cx - P[0]) * n[0] + (rooms[i].cy - P[1]) * n[1] > 0) n = [-n[0], -n[1]]
+    return { P, d, n, L }
+  }
+  /** stretches of an edge with no room on the other side (so outside air, a courtyard or a gap) */
+  const freeExt = (i: number, e: number): [number, number][] => {
+    const { P, d, n, L } = edgeOf(i, e), st = Math.max(0.05 * mm, L / 300), off = Math.max(gOut * 0.5, 0.03 * mm), out: [number, number][] = []
+    let a = -1
+    for (let s2 = 0; s2 <= L + 1e-9; s2 += st) {
+      const x = P[0] + d[0] * s2 + n[0] * off, y = P[1] + d[1] * s2 + n[1] * off
+      const free = !nearRooms[i].some((j) => inPoly(rooms[j].q, x, y))
+      if (free && a < 0) a = s2
+      if (!free && a >= 0) { out.push([a, s2 - st]); a = -1 }
+    }
+    if (a >= 0) out.push([a, L])
+    return out.filter(([x0, x1]) => x1 - x0 > 0.3 * mm)
+  }
+  const extFree = rooms.map((r, i) => [0, 1, 2, 3].map((e) => (r.dead ? [] : freeExt(i, e))))
+  const extLenM = extFree.map((es) => es.reduce((a, iv) => a + iv.reduce((b, [x0, x1]) => b + x1 - x0, 0), 0) / mm)
+  const openings: Opening[] = []
+  const mkOpening = (i: number, e: number, kind: 'win' | 'door', mid: number, w: number): Opening => {
+    const { P, d, n } = edgeOf(i, e)
+    const at = (along: number, off: number): Pt => [P[0] + d[0] * along + n[0] * off, P[1] + d[1] * along + n[1] * off]
+    const outF = gOut + (isRetro(i) ? insMm : 0), w2 = w / 2, ee = 0.03, rw = Math.max(w2, 0.85 * cs0), rd = 1.2 * cs0
+    return { room: i, e, kind, P, d, n, s0: mid - w2, s1: mid + w2, open: false, openable: true, az: Math.atan2(n[0], -n[1]), depth: outF,
+      poly: [at(mid - w2, -gOut - ee), at(mid + w2, -gOut - ee), at(mid + w2, outF + ee), at(mid - w2, outF + ee), at(mid - w2, -gOut - ee)],
+      ras: [at(mid - rw, -gOut - rd), at(mid + rw, -gOut - rd), at(mid + rw, outF + rd), at(mid - rw, outF + rd), at(mid - rw, -gOut - rd)] }
+  }
+  const taken = rooms.map(() => [[], [], [], []] as [number, number][][])
+  if (frontDoors) for (const g of dwIds) {
+    const pref = (i: number) => [2, 0, 1, 1, 9][rooms[i].fn] // living room first, then kitchen, then bedrooms; never a bathroom
+    let best: { i: number; e: number; mid: number; score: number } | null = null
+    for (const i of groups.get(g)!) for (let e = 0; e < 4; e++) for (const [x0, x1] of extFree[i][e]) {
+      const room = x1 - x0 - doorMm - 2 * clr
+      if (room <= 0 || pref(i) > 5) continue
+      const score = pref(i) * 100 - room / mm
+      if (!best || score < best.score) best = { i, e, mid: x0 + clr + doorMm / 2 + room * (0.2 + 0.6 * s.random()), score }
+    }
+    if (!best) continue
+    const o = mkOpening(best.i, best.e, 'door', best.mid, doorMm)
+    o.openable = s.random() < doorOpen
+    openings.push(o)
+    taken[best.i][best.e].push([o.s0 - clr, o.s1 + clr])
+    // the doorway breaks the room's outline and keeps furniture clear, like an inner door
+    const r = rooms[best.i], U = r.ins[best.e], V = r.ins[(best.e + 1) % 4], l2 = dist(U, V) ** 2
+    const tt = (s2: number) => { const p2: Pt = [o.P[0] + o.d[0] * s2 - o.n[0] * gOut, o.P[1] + o.d[1] * s2 - o.n[1] * gOut]; return ((p2[0] - U[0]) * (V[0] - U[0]) + (p2[1] - U[1]) * (V[1] - U[1])) / l2 }
+    r.doors.push({ e: best.e, t0: Math.min(tt(o.s0), tt(o.s1)), t1: Math.max(tt(o.s0), tt(o.s1)) })
+  }
+  if (winSpace > 0) for (const i of live) {
+    if (rooms[i].dead) continue
+    const wMm = (rooms[i].fn === BAT ? Math.min(0.7, winW) : winW) * mm
+    for (let e = 0; e < 4; e++) for (const [x0, x1] of extFree[i][e]) {
+      for (const [a0, b0] of subtract(x0 + clr, x1 - clr, taken[i][e])) {
+        const Lf = b0 - a0
+        let n = Math.max(1, Math.round(Lf / (winSpace * mm)))
+        while (n > 0 && n * wMm + (n - 1) * 0.4 * mm > Lf) n--
+        for (let k = 0; k < n; k++) {
+          const o = mkOpening(i, e, 'win', a0 + (Lf * (k + 0.5)) / n, wMm)
+          o.openable = s.random() < winShare
+          openings.push(o)
+        }
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------- furniture, vents and heaters
+  for (const i of live) furnish(rooms[i], mm, rnd, Math.max(furnGap * mm, planW * 1.2))
+  // ---------------------------------------------------------------- the day: outdoor air, sun, cooking, a household routine
+  const outAt = (h: number) => {
+    if (!dayOn) return outBase + warm
+    const hh = ((h % 24) + 24) % 24, up = hh >= 5 && hh < 15
+    const ph = up ? (hh - 5) / 10 : (hh >= 15 ? hh - 15 : hh + 9) / 14
+    return dayLo + (dayHi - dayLo) * (up ? 0.5 - 0.5 * Math.cos(Math.PI * ph) : 0.5 + 0.5 * Math.cos(Math.PI * ph)) + warm
+  }
+  const hod = (h: number) => ((h % 24) + 24) % 24
+  const hobOn = (h: number) => cook && (!dayOn || (hod(h) >= 6.75 && hod(h) < 7.75) || (hod(h) >= 17.5 && hod(h) < 19.25))
+  const asleep = (h: number) => dayOn && (hod(h) >= 23 || hod(h) < 6.5)
+  /** where the residents are: away, kitchen, living room, their own bedroom, bathroom */
+  const ACT = (h: number): number[] => {
+    const x = hod(h)
+    if (x >= 23 || x < 6.5) return [0, 0, 0, 1, 0]
+    if (x < 8.5) return [0, 0.45, 0.15, 0.15, 0.25]
+    if (x < 17) return [0.65, 0.08, 0.15, 0.1, 0.02]
+    if (x < 19.5) return [0.05, 0.45, 0.35, 0.1, 0.05]
+    return [0, 0.1, 0.6, 0.25, 0.05]
+  }
+  const residents = new Map<number, { room: number; spot: Spot | null }[]>()
+  for (const g of dwIds) {
+    const m = groups.get(g)!, list: { room: number; spot: Spot | null }[] = []
+    for (const i of m) if (rooms[i].fn === BED || rooms[i].fn === CHI) for (const sp of rooms[i].spots) if (sp.kind === 'lie') list.push({ room: i, spot: sp })
+    if (!list.length) list.push({ room: m.find((i) => rooms[i].fn === LIV) ?? m[0], spot: null })
+    residents.set(g, list)
+  }
+  const roomsOf = (g: number, fns: number[]) => groups.get(g)!.filter((i) => !rooms[i].dead && fns.includes(rooms[i].fn))
+  const occAt = (h: number) => {
+    const occ = new Float64Array(R), a = ACT(h)
+    for (const g of dwIds) {
+      const res = residents.get(g)!, N = res.length
+      const put = (L: number[], n: number) => { if (L.length) for (const i of L) occ[i] += n / L.length }
+      const kit = roomsOf(g, [KIT]), liv = roomsOf(g, [LIV])
+      put(kit.length ? kit : liv, a[1] * N); put(liv.length ? liv : kit, a[2] * N)
+      for (const r of res) occ[r.room] += a[3]
+      const bat = roomsOf(g, [BAT]); put(bat.length ? bat : groups.get(g)!, a[4] * N)
+    }
+    return occ
+  }
+
+  // ---------------------------------------------------------------- people
+  const hasHob = rooms.map((r) => r.heaters.some((h) => h.kind === 'hob'))
+  const nRad = rooms.map((r) => r.heaters.filter((h) => h.kind === 'rad' || h.kind === 'rail').length)
+  const people: { kind: Spot['kind']; p: Pt; q: Pt; sc: number; room: number }[] = []
+  const takenP = rooms.map(() => [] as Pt[])
+  const centreOf = (sp: Spot): Pt => (sp.kind === 'lie' ? lerp(sp.p, sp.q, 0.5) : sp.p)
+  const addPerson = (i: number, sp: Spot, child: boolean) => {
+    const c = centreOf(sp)
+    takenP[i].push(c)
+    people.push({ kind: sp.kind, p: sp.p, q: sp.q, sc: child ? 0.66 + rnd() * 0.08 : 0.95 + rnd() * 0.1, room: i })
+    if (peopleWarm) rooms[i].heaters.push({ p: circle(c[0], c[1], 0.28 * mm, 12), T: 33, rate: 0.05, kind: 'person' })
+  }
+  const tryPlace = (i: number, kinds: Spot['kind'][], child: boolean) => {
+    for (const kd of kinds) for (const sp of rooms[i].spots.filter((x) => x.kind === kd).sort(() => rnd() - 0.5)) {
+      if (takenP[i].some((t2) => dist(t2, centreOf(sp)) < 0.55 * mm)) continue
+      addPerson(i, sp, child); return true
+    }
+    return false
+  }
+  if (dayOn && routine) {
+    const a = ACT(hourT)
+    for (const g of dwIds) for (const res of residents.get(g)!) {
+      let u = rnd(), act = 0
+      while (act < 4 && u > a[act]) { u -= a[act]; act++ }
+      const child = rooms[res.room].fn === CHI
+      const kit = roomsOf(g, [KIT]), liv = roomsOf(g, [LIV]), bat = roomsOf(g, [BAT])
+      const pick = (L: number[]) => L[Math.floor(rnd() * L.length)]
+      if (act === 0) continue
+      if (act === 3) {
+        if (asleep(hourT) && res.spot && !takenP[res.room].some((t2) => dist(t2, centreOf(res.spot!)) < 0.2 * mm)) addPerson(res.room, res.spot, child)
+        else tryPlace(res.room, ['desk', 'lie', 'walk'], child)
+      } else if (act === 1 && (kit.length || liv.length)) tryPlace(kit.length ? pick(kit) : pick(liv), hobOn(hourT) ? ['stand', 'dine', 'walk'] : ['dine', 'walk', 'stand'], child)
+      else if (act === 2 && (liv.length || kit.length)) tryPlace(liv.length ? pick(liv) : pick(kit), ['sit', 'dine', 'walk'], child)
+      else if (act === 4 && bat.length) tryPlace(pick(bat), ['walk', 'stand'], child)
+    }
+  } else {
+    // in about a third of the rooms, on beds, sofas and chairs, at the hob or walking about; bathrooms rarely
+    const busy = [1.2, 1.6, 0.9, 0.9, 0.3]
+    const pool = live.filter((i) => rooms[i].spots.length).map((i) => ({ i, key: Math.pow(rnd(), 1 / busy[rooms[i].fn]) })).sort((a, b) => b.key - a.key)
+    for (const o of pool.slice(0, Math.round(shareP * live.length))) {
+      let n = 1
+      while (n < 4 && rnd() < (crowd - 1) / crowd) n++
+      for (let k = 0; k < n; k++) tryPlace(o.i, ['sit', 'dine', 'desk', 'lie', 'stand', 'walk'].sort(() => rnd() - 0.5) as Spot['kind'][], rooms[o.i].fn === CHI || rnd() < 0.1)
+    }
+  }
+  const occNow = new Float64Array(R)
+  for (const pp of people) occNow[pp.room]++
+
+  // ================================================================ heat balance: each room finds its own mean temperature
+  // Lumped model per room: outside walls, windows and doors (U·A), draughts, mechanical ventilation with heat recovery
+  // (bypassed when cooler air helps), open windows and doors (stack-driven exchange), walls and open doorways to the
+  // neighbours, people, cooking, appliances, sun through the glass, heating held at the thermostat within what the
+  // radiators (or underfloor loops) can give, and thermal mass. The air simulation then shows the pattern around it.
+  const Hh = 2.5, RC = 1200
+  const Vr = rooms.map((r) => r.area * Hh)
+  const opOf = rooms.map(() => [] as number[])
+  openings.forEach((o, k) => opOf[o.room].push(k))
+  const wM = (o: Opening) => (o.s1 - o.s0) / mm
+  const Uwall = (i: number) => (isRetro(i) ? 0.2 : 0.15 + 2.0 * Math.pow(1 - insul, 1.3))
+  const Gfab = rooms.map((_, i) => {
+    let aWin = 0, aDoor = 0
+    for (const k of opOf[i]) { const o = openings[k]; if (o.kind === 'win') aWin += wM(o) * 1.4; else aDoor += wM(o) * 2.0 }
+    return Uwall(i) * Math.max(0, extLenM[i] * Hh - aWin - aDoor) + (isRetro(i) ? 1.2 : 2.8) * aWin + 1.8 * aDoor
+  })
+  const nbL = rooms.map(() => [] as { j: number; g: number }[])
+  for (const sh of shared) { const g = 1.8 * ((sh.s1 - sh.s0) / mm) * Hh; nbL[sh.i].push({ j: sh.j, g }); nbL[sh.j].push({ j: sh.i, g }) }
+  for (const d of doors) { nbL[d.a].push({ j: d.b, g: RC * 0.05 }); nbL[d.b].push({ j: d.a, g: RC * 0.05 }) }
+  const qOpen = (o: Opening, dT: number) => { // m³/s through an open window or door: buoyancy plus a little wind
+    const A = o.kind === 'win' ? 0.3 * wM(o) : 0.9 * 2.0, hh = o.kind === 'win' ? 1.3 : 2.0
+    return ((0.6 * A) / 3) * Math.sqrt((9.81 * hh * Math.max(0.3, Math.abs(dT))) / 293) + 0.025 * A * Math.max(0.5, windV)
+  }
+  const opensNow = (Ti: number, To: number, h: number, was: boolean) =>
+    winRule === 2 || (winRule === 3 && (!dayOn || hod(h) >= 22 || hod(h) < 7)) || (winRule === 1 && (was ? Ti > 21.5 && To < Ti - 0.2 : Ti > 23 && To < Ti - 1))
+  const solarGain = (i: number, h: number) => {
+    if (!dayOn || sunK <= 0) return 0
+    let q = 0
+    for (const k of opOf[i]) { const o = openings[k]; if (o.kind === 'win') q += wM(o) * 1.4 * 0.8 * 0.6 * (isRetro(i) ? 0.3 : 0.85) * solarOn(o.az, h) * sunK }
+    return q
+  }
+  type Bal = { T: Float64Array; Q: Float64Array; open: Uint8Array; rec: Float64Array; To: number }
+  const solve = (h: number, To: number, occ: Float64Array, T: Float64Array, Tp: Float64Array | null, dtS: number, open: Uint8Array, iters: number): Bal => {
+    const Q = new Float64Array(R), rec = new Float64Array(R)
+    for (let it = 0; it < iters; it++) for (const i of live) {
+      if (rooms[i].dead) continue
+      const Ti = T[i], r = rooms[i]
+      if (it % 8 === 0) open[i] = opensNow(Ti, To, h, !!open[i]) ? 1 : 0
+      let gOpen = 0
+      const wide = purge && isRetro(i) && asleep(h)
+      for (const k of opOf[i]) { const o = openings[k]; if (open[i] && (o.openable || wide)) gOpen += RC * qOpen(o, Ti - To) * (wide ? 2 : 1) }
+      rec[i] = To < Ti && Ti > 23 ? 0 : isRetro(i) ? 0.9 : recovery
+      const gOut = Gfab[i] + (RC * Vr[i] * (isRetro(i) ? 0.1 : infil)) / 3600 + ((RC * Vr[i] * ach) / 3600) * (1 - rec[i]) + gOpen
+      const c = Tp ? (cap[i] / dtS) : 0
+      let gS = gOut + c, sS = gOut * To + c * (Tp ? Tp[i] : 0)
+      sS += occ[i] * (asleep(h) ? 50 : 70) + 3 * r.area + (hasHob[i] && hobOn(h) ? (dayOn ? 900 : 150) : 0) + solarGain(i, h)
+      for (const nb of nbL[i]) { gS += nb.g; sS += nb.g * T[nb.j] }
+      let Tn = sS / gS
+      if (radOn) {
+        const set = airBase + (r.fn === BAT ? 2 : 0)
+        const qMax = isRetro(i) ? 8 * r.area * Math.max(0, 29 - Ti) : nRad[i] * 35 * Math.max(0, radT - Ti)
+        if (Tn < set && qMax > 0) { Q[i] = Math.min(qMax, (set - Tn) * gS); Tn += Q[i] / gS }
+      }
+      T[i] = Tn
+    }
+    return { T, Q, open, rec, To }
+  }
+  const cap = rooms.map((r) => r.area * massK * 1000)
+  const balanceFor = (shift: number): Bal => {
+    if (!balanceOn) {
+      const T = new Float64Array(R).fill(airBase), open = new Uint8Array(R), To = outAt(hourT) + shift
+      for (const i of live) open[i] = opensNow(airBase, To, hourT, false) ? 1 : 0
+      return { T, Q: new Float64Array(R).fill(radOn ? 1 : 0), open, rec: new Float64Array(R).fill(recovery), To }
+    }
+    const T = new Float64Array(R).fill(airBase), open = new Uint8Array(R)
+    if (!dayOn) return solve(hourT, outAt(hourT) + shift, occNow, T, null, 0, open, 240)
+    // three days of the same weather, in quarter hours, so the building's mass settles into the daily swing
+    let res: Bal | null = null
+    const dH = 0.25, end = 48 + hourT
+    for (let t = dH; t <= end + 1e-9; t += dH) res = solve(t, outAt(t) + shift, occAt(t), T, T.slice(), dH * 3600, open, 3)
+    return res ?? solve(hourT, outAt(hourT) + shift, occNow, T, null, 0, open, 240)
+  }
+  const bal = balanceFor(0)
+  const Tout = bal.To
+  for (const o of openings) o.open = !!bal.open[o.room] && (o.openable || (purge && isRetro(o.room) && asleep(hourT)))
+  const Tsi = rooms.map((_, i) => bal.T[i] - (Uwall(i) / 7.7) * (bal.T[i] - Tout))
+  const Tsup = rooms.map((_, i) => Tout + bal.rec[i] * (bal.T[i] - Tout))
+  // slit-scan: the same building in other years, one band each
+  const yearsB = slits > 1 ? Array.from({ length: slits }, (_, b) => Math.round(REC0 + ((REC1 - REC0) * b) / (slits - 1))) : []
+  const bandOff = yearsB.map((y) => {
+    const sh = (fromRecord ? recAt(y) - recAt(yearNow) : byHand * ((y - REC0) / (REC1 - REC0)) - warm) * exaggerate
+    const b2 = balanceFor(sh)
+    return { off: Array.from(b2.T, (v, i) => v - bal.T[i]), out: b2.To - Tout }
+  })
+
+  // ---------------------------------------------------------------- heaters follow the balance: on where heat is needed
+  for (const [i, r] of rooms.entries()) {
+    const on = bal.Q[i] > 1
+    if (isRetro(i)) {
+      r.heaters = r.heaters.filter((h) => h.kind !== 'rad' && h.kind !== 'rail')
+      r.items = r.items.filter((it) => !it.rad)
+      if (on) r.heaters.push({ p: insetQuad(r.ins, [0.3 * mm, 0.3 * mm, 0.3 * mm, 0.3 * mm]) ?? r.ins, T: 27, rate: 0.004, kind: 'rad' })
+    } else {
+      const full = Math.max(1, nRad[i] * 35 * Math.max(1, radT - bal.T[i]))
+      r.heaters = r.heaters.filter((h) => (h.kind === 'hob' ? hobOn(hourT) : h.kind === 'person' ? true : on))
+      for (const h of r.heaters) if (h.kind === 'rad' || h.kind === 'rail') { h.T = h.kind === 'rail' ? radT - 5 : radT; if (balanceOn) h.rate = RAD_RATE * clamp(bal.Q[i] / full, 0.2, 1) }
+    }
+  }
+  const solids: Poly[] = furn === 3 ? rooms.flatMap((r) => r.items.filter((it) => it.solid).map((it) => it.fp)) : []
+  const solidBox = solids.map((p) => box([p]))
+
+  // ================================================================ simulate the air
+  const openPorts = openings.filter((o) => o.open)
+  const ports: { a: number; b: number }[] = doors.map((d) => ({ a: d.a, b: d.b }))
+  const OUT = R + ports.length // outside air: compatible only with itself
+  // outside air costs cells too: coarsen the grid a little when much of it is in play
+  const outA = openPorts.length ? Math.max(0, F.w * F.h - fillA) : 0
+  const csSim = Math.min(cs0 * clamp(Math.sqrt((fillA + outA) / fillA), 1, 1.6), Math.max(cs0, doorMm / 2.2))
+  const nx = Math.max(12, Math.round(F.w / csSim)), ny = Math.max(12, Math.round(F.h / csSim))
+  const cw = F.w / nx, ch = F.h / ny, cs = (cw + ch) / 2
+  const perStep = 1.2 / jetV                       // cells per step for 1 m/s
+  const dt = (perStep * cs) / mm                   // seconds of real time per step
+  const turn = Math.sqrt(fillA / Math.max(1, live.length)) / cs * 2.2 // steps for one turnover of an average room
+  const perFrame = (turn * motionRate) / 300, sub = Math.ceil(perFrame), slow = perFrame / sub
+  const flow = s.motion ? perStep * slow : perStep
+  const physics = JSON.stringify([s.motion, nRooms, nTypes, spread, compact, modM, shareP, crowd, peopleWarm, furnGap, planW, bufFew, bufMany, nCourt, courtSize, courtLobes, wallT, doorW, loops, furn, airBase, outBase, insul, recovery, jetV,
+    radMode, radT, cook, swirl, runFor, average, effort, F, s.motion ? [fromRecord, year, byHand, exaggerate, runYears, yearsIn, motionRate] : warm,
+    balanceOn, massK, infil, ach, dayOn, hourT, dayHi, dayLo, sunK, routine, winSpace, winW, winRule, winShare, frontDoors, doorOpen, spillM, windFrom, windV, retroShare, retroSplit, insulT, purge,
+    Array.from(bal.T, (v) => Math.round(v * 100)), openings.map((o) => +o.open)])
+  let cut = false
+  const sim = s.memo(physics, () => {
+    const label = new Int32Array(nx * ny).fill(-1), cold = new Uint8Array(nx * ny).fill(1)
+    const cellsIn = (p: Poly, f: (k: number, x: number, y: number) => void) => {
+      const b = box([p])
+      const i0 = Math.max(0, Math.floor((b.x - F.x) / cw - 0.5)), i1 = Math.min(nx - 1, Math.ceil((b.x + b.w - F.x) / cw))
+      const j0 = Math.max(0, Math.floor((b.y - F.y) / ch - 0.5)), j1 = Math.min(ny - 1, Math.ceil((b.y + b.h - F.y) / ch))
+      for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
+        const x = F.x + (i + 0.5) * cw, y = F.y + (j + 0.5) * ch
+        if (inPoly(p, x, y)) f(j * nx + i, x, y)
+      }
+    }
+    const Tw = new Float32Array(nx * ny).fill(Tout), Ti = new Float32Array(nx * ny).fill(Tout), inQ = new Uint8Array(nx * ny)
+    rooms.forEach((r, ri) => {
+      cellsIn(r.q, (k, x, y) => { // inside the room's outline: air, or wall (cold if it faces outside)
+        inQ[k] = 1; Ti[k] = bal.T[ri]
+        if (!r.dead && inPoly(r.ins, x, y)) { label[k] = ri; cold[k] = 0; return }
+        Tw[k] = Tsi[ri]
+        let be = 0, bd = Infinity
+        for (let e = 0; e < 4; e++) { const d = segDist(r.q[e], r.q[(e + 1) % 4], x, y); if (d < bd) { bd = d; be = e } }
+        cold[k] = r.ext[be] ? 1 : 0
+      })
+    })
+    rooms.forEach((r, ri) => { if (!r.dead) cellsIn(grow(r.q, gOut + (isRetro(ri) ? insMm : 0)), (k) => { inQ[k] = 1 }) }) // outer walls are as thick as inner ones
+    doors.forEach((d, di) => cellsIn(d.ras, (k) => { label[k] = R + di; cold[k] = 0; Ti[k] = (bal.T[d.a] + bal.T[d.b]) / 2 }))
+    for (const p of solids) cellsIn(p, (k) => { if (label[k] < R) { label[k] = -1; cold[k] = 0 } })
+    const src = new Float32Array(nx * ny), jets: { cells: number[]; vx: number; vy: number }[] = [], heat: { cells: number[]; T: number; rate: number }[] = []
+    const supply: number[] = []
+    const jet = 1.2 // cells per step
+    for (const r of rooms) {
+      if (r.dead) continue
+      if (r.vent) {
+        const [px, py] = r.vent.at, [dx, dy] = r.vent.dir, w = 0.22 * mm, depth = Math.max(1.6 * cs, 0.45 * mm)
+        const strip: Poly = [[px - dy * w, py + dx * w], [px + dy * w, py - dx * w], [px + dy * w + dx * depth, py - dx * w + dy * depth], [px - dy * w + dx * depth, py + dx * w + dy * depth]]
+        const cells: number[] = []
+        cellsIn([...strip, strip[0]], (k) => { if (label[k] >= 0) cells.push(k) })
+        if (cells.length) {
+          for (const k of cells) { src[k] += (jet * 0.5 * Math.max(1, (2 * w) / cs)) / cells.length; supply.push(k) }
+          jets.push({ cells, vx: dx * jet, vy: dy * jet })
+        }
+      }
+      if (r.extract) {
+        const rr = Math.max(1.2 * cs, 0.25 * mm), cells: number[] = []
+        cellsIn(circle(r.extract[0], r.extract[1], rr, 12), (k) => { if (label[k] >= 0) cells.push(k) })
+        for (const k of cells) src[k] -= 1 / cells.length // scaled to balance in the solver
+      }
+      for (const h of r.heaters) {
+        const cells: number[] = []
+        cellsIn(h.p, (k) => { if (label[k] >= 0) cells.push(k) })
+        if (!cells.length) { const c = centroid(h.p), i = Math.floor((c[0] - F.x) / cw), j = Math.floor((c[1] - F.y) / ch); if (i >= 0 && j >= 0 && i < nx && j < ny && label[j * nx + i] >= 0) cells.push(j * nx + i) }
+        if (cells.length) heat.push({ cells, T: h.T, rate: h.rate })
+      }
+    }
+    // open windows and doors: the reveal is part of the room. Outside is one field of air round the whole building:
+    // the wind comes in on the upwind edges of the sheet, flows round the building and leaves downwind, with wakes and
+    // eddies behind it; air from each open window joins that flow and mixes away with distance
+    for (const o of openPorts) cellsIn(o.poly, (k) => { label[k] = o.room; cold[k] = 0; Ti[k] = bal.T[o.room] })
+    const sponge = new Float32Array(nx * ny), near = new Float32Array(nx * ny).fill(Infinity), nearO = new Int32Array(nx * ny).fill(-1)
+    const exch: { cells: number[]; vx: number; vy: number }[] = []
+    const wa = ((windFrom + 180) * Math.PI) / 180, wTo: Pt = [Math.sin(wa), -Math.cos(wa)], wCells = windV * perStep
+    if (openPorts.length) {
+      const edgeM = 2, mix = 0.0045 / spillM
+      for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+        const k = j * nx + i
+        if (inQ[k] || label[k] >= 0) continue
+        label[k] = OUT; cold[k] = 0; Ti[k] = Tout
+        const dE = (Math.min(i, nx - 1 - i, j, ny - 1 - j) * cs) / mm
+        sponge[k] = dE < edgeM ? Math.max(mix, 0.25 * (1 - dE / edgeM) ** 2) : mix
+        // the sheet's edges: wind in upwind, out downwind (and a little way out everywhere, so still air can leave)
+        let s2 = 0
+        if (i === 0) s2 += wTo[0] * wCells; if (i === nx - 1) s2 -= wTo[0] * wCells
+        if (j === 0) s2 += wTo[1] * wCells; if (j === ny - 1) s2 -= wTo[1] * wCells
+        if (i === 0 || j === 0 || i === nx - 1 || j === ny - 1) src[k] += s2 - 0.01
+      }
+      // near each window: how close to its mouth (for the colour to carry on from the room)
+      const rad = 1.5 * mm
+      for (const [oi, o] of openPorts.entries()) {
+        const m = (o.s0 + o.s1) / 2, c: Pt = [o.P[0] + o.d[0] * m + o.n[0] * o.depth, o.P[1] + o.d[1] * m + o.n[1] * o.depth]
+        cellsIn(circle(c[0], c[1], rad + (o.s1 - o.s0) / 2, 24), (k, x, y) => { if (label[k] >= 0 && label[k] !== OUT) return; const dn = Math.hypot(x - c[0], y - c[1]) / rad; if (dn < near[k]) { near[k] = dn; nearO[k] = oi } })
+      }
+      // a window trades air both ways (warm out at the top, cool in at the bottom); in plan: room air leaves into the
+      // outside flow, a tongue of outdoor air comes in, each with the other side's temperature
+      for (const o of openPorts) {
+        const v = clamp(0.15 + 0.12 * Math.sqrt(Math.abs(bal.T[o.room] - Tout)), 0.15, 0.9) * (o.kind === 'door' ? 1.3 : 1) * perStep
+        const band = Math.max(1.6 * cs0, 0.2 * mm), cOut: number[] = [], cIn: number[] = []
+        const strip = (off0: number, off1: number): Poly => { const a = (al: number, of: number): Pt => [o.P[0] + o.d[0] * al + o.n[0] * of, o.P[1] + o.d[1] * al + o.n[1] * of]; return [a(o.s0, off0), a(o.s1, off0), a(o.s1, off1), a(o.s0, off1), a(o.s0, off0)] }
+        cellsIn(strip(o.depth, o.depth + band), (k) => { if (label[k] === OUT) cOut.push(k) })
+        cellsIn(strip(-gOut - band, -gOut + 0.02), (k) => { if (label[k] === o.room) cIn.push(k) })
+        if (!cOut.length || !cIn.length) continue
+        for (const k of cOut) src[k] += v * 0.5
+        for (const k of cIn) src[k] += v * 0.8
+        exch.push({ cells: cOut, vx: o.n[0] * v * 0.6, vy: o.n[1] * v * 0.6 }, { cells: cIn, vx: -o.n[0] * v, vy: -o.n[1] * v })
+        heat.push({ cells: cOut, T: bal.T[o.room], rate: 0.35 }, { cells: cIn, T: Tout, rate: 0.5 })
+      }
+    }
+    const dA = Int32Array.from(ports.map((d) => d.a)), dB = Int32Array.from(ports.map((d) => d.b))
+    const air = new Plan({ nx, ny, R, label, dA, dB, cold, src, jets: [...jets, ...exch], heat, supply, supT: supply.map((k) => Tsup[label[k] < R ? label[k] : 0] ?? Tout),
+      Tinit: Ti, Tw, target: Float32Array.from(rooms, (_, i) => (balanceOn ? bal.T[i] : NaN)), OUT, sponge, Tout, wind: [wTo[0] * windV * perStep, wTo[1] * windV * perStep], swirl: swirl * 0.3, seed: s.seed })
+    const n = Math.ceil(runFor * turn), from = Math.floor(n * 0.5)
+    const avg = average && !s.motion
+    for (let i = 0; i < n; i++) {
+      air.step()
+      if (avg && i >= from) air.accumulate()
+      if ((i & 7) === 0 && Date.now() - t0 > 5200) { cut = true; break } // the app stops a run at 8 s
+    }
+    if (avg) air.useAverage()
+    if (s.motion) air.slowDown(slow)
+    air.keep()
+    return { air, label, near, nearO }
+  })
+  const { air, label, nearO } = sim
+  let simSteps = Math.ceil(runFor * turn)
+  if (s.motion) {
+    const want = Math.round(time * 30)
+    if (want < air.frame) air.restore()
+    while (air.frame < want) {
+      for (let i = 0; i < sub; i++) air.step()
+      air.frame++
+      if (Date.now() - t0 > 6000) { cut = true; break }
+    }
+    simSteps += air.frame * sub * slow
+  }
+  const [TF, UF, VF] = air.fields()
+  const dA = ports.map((d) => d.a), dB = ports.map((d) => d.b)
+  const compat = (c: number, q: number) => c === q || (c >= R && (dA[c - R] === q || dB[c - R] === q)) || (q >= R && (dA[q - R] === c || dB[q - R] === c))
+  // smoothing: average each cell with the neighbours it shares air with, a few passes, so colour transitions soften
+  if (smooth > 0) {
+    const tmp = new Float32Array(nx * ny)
+    for (const A of [TF, UF, VF]) for (let pass = 0; pass < smooth; pass++) {
+      for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+        const k = j * nx + i, l = label[k]
+        if (l < 0) { tmp[k] = A[k]; continue }
+        let sum = A[k] * 2, w = 2
+        if (i > 0 && label[k - 1] >= 0 && compat(label[k - 1], l)) { sum += A[k - 1]; w++ }
+        if (i < nx - 1 && label[k + 1] >= 0 && compat(label[k + 1], l)) { sum += A[k + 1]; w++ }
+        if (j > 0 && label[k - nx] >= 0 && compat(label[k - nx], l)) { sum += A[k - nx]; w++ }
+        if (j < ny - 1 && label[k + nx] >= 0 && compat(label[k + nx], l)) { sum += A[k + nx]; w++ }
+        tmp[k] = sum / w
+      }
+      A.set(tmp)
+    }
+  }
+  // masked smooth sampling: only cells of the same room (or its doorways) count, so walls stay sharp
+  const sampleM = (A: Float32Array, x: number, y: number, lab: number) => {
+    const gx = (x - F.x) / cw - 0.5, gy = (y - F.y) / ch - 0.5, i = Math.round(gx), j = Math.round(gy)
+    const fx = Math.max(-0.5, Math.min(0.5, gx - i)), fy = Math.max(-0.5, Math.min(0.5, gy - j))
+    const wx = [0.5 * (0.5 - fx) ** 2, 0, 0.5 * (0.5 + fx) ** 2], wy = [0.5 * (0.5 - fy) ** 2, 0, 0.5 * (0.5 + fy) ** 2]
+    wx[1] = 1 - wx[0] - wx[2]; wy[1] = 1 - wy[0] - wy[2]
+    let acc = 0, ws = 0
+    for (let b = -1; b <= 1; b++) for (let a = -1; a <= 1; a++) {
+      const ii = i + a, jj = j + b
+      if (ii < 0 || jj < 0 || ii >= nx || jj >= ny) continue
+      const k = jj * nx + ii, l = label[k]
+      if (l < 0 || !compat(l, lab)) continue
+      const w = wx[a + 1] * wy[b + 1]
+      acc += w * A[k]; ws += w
+    }
+    if (ws > 1e-6) return acc / ws
+    for (let r = 2; r <= 4; r++) for (let b = -r; b <= r; b++) for (let a = -r; a <= r; a++) {
+      const ii = i + a, jj = j + b
+      if (ii < 0 || jj < 0 || ii >= nx || jj >= ny) continue
+      const l = label[jj * nx + ii]
+      if (l >= 0 && compat(l, lab)) return A[jj * nx + ii]
+    }
+    return NaN
+  }
+  const tempAt = (x: number, y: number, lab: number) => sampleM(TF, x, y, lab)
+  const velAt = (x: number, y: number, lab: number): Pt => [sampleM(UF, x, y, lab) / flow, sampleM(VF, x, y, lab) / flow]
+
+  // ================================================================ where is the air: rooms, doorways, furniture
+  const revealExt = openPorts.map((o) => { const a = (al: number, of: number): Pt => [o.P[0] + o.d[0] * al + o.n[0] * of, o.P[1] + o.d[1] * al + o.n[1] * of], f = o.depth + 0.01
+    return [a(o.s0, -gOut - 0.03), a(o.s1, -gOut - 0.03), a(o.s1, f), a(o.s0, f), a(o.s0, -gOut - 0.03)] as Poly })
+  const revealBox = revealExt.map((p) => bbox(p))
+  const inReveal = (x: number, y: number) => revealExt.some((p, i) => { const b = revealBox[i]; return x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3] && inPoly(p, x, y) })
+  const airPolys: { p: Poly; lab: number }[] = [...live.map((i) => ({ p: rooms[i].ins, lab: i })), ...doors.map((d, di) => ({ p: d.poly, lab: R + di })),
+    ...openPorts.map((_, oi) => ({ p: revealExt[oi], lab: openPorts[oi].room }))]
+  const gridLab = (x: number, y: number) => { const i = Math.floor((x - F.x) / cw), j = Math.floor((y - F.y) / ch); return i < 0 || j < 0 || i >= nx || j >= ny ? -1 : label[j * nx + i] }
+  const bandH = Math.max(4, Math.sqrt(meanArea) / 2), nb = Math.ceil(F.h / bandH) + 1
+  const bandsOf = (ps: Poly[]) => {
+    const out: number[][] = Array.from({ length: nb }, () => [])
+    ps.forEach((p, n) => { const b = box([p]); for (let k = Math.max(0, Math.floor((b.y - F.y) / bandH)); k <= Math.min(nb - 1, Math.floor((b.y + b.h - F.y) / bandH)); k++) out[k].push(n) })
+    return out
+  }
+  const airBand = bandsOf(airPolys.map((a) => a.p)), solidBand = bandsOf(solids)
+  const bld = live.filter((i) => !rooms[i].dead).map((i) => bbox(grow(rooms[i].q, gOut + (isRetro(i) ? insMm : 0))))
+  const bldBand = bandsOf(bld.map((b) => [[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]], [b[0], b[1]]] as Poly))
+  const band = (y: number) => Math.max(0, Math.min(nb - 1, Math.floor((y - F.y) / bandH)))
+  const clear: { x: number; y: number; w: number; h: number }[] = []
+  const inClear = (x: number, y: number) => clear.some((c) => x > c.x && x < c.x + c.w && y > c.y && y < c.y + c.h)
+  const inSolid = (x: number, y: number) => solidBand[band(y)].some((n) => { const b = solidBox[n]; return x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h && inPoly(solids[n], x, y) })
+  const labelAt = (x: number, y: number) => {
+    if (inSolid(x, y)) return -1
+    let found = -1
+    for (const n of airBand[band(y)]) if (inPoly(airPolys[n].p, x, y)) { found = airPolys[n].lab; if (found >= R) return found }
+    if (found < 0 && gridLab(x, y) === OUT) return OUT
+    return found
+  }
+
+  // ---------------------------------------------------------------- probes and labels reserve room first
+  const probes: { x: number; y: number; t: string }[] = []
+  for (let i = 0; i < nProbe; i++) {
+    const def = [[0.35, 0.35], [0.65, 0.6], [0.2, 0.75], [0.8, 0.25]][i]
+    const x = param(`Probe ${i + 1} · x`, Math.round(F.x + def[0] * F.w), { min: 0, max: Math.round(s.w), step: 0.5, unit: 'mm' })
+    const y = param(`Probe ${i + 1} · y`, Math.round(F.y + def[1] * F.h), { min: 0, max: Math.round(s.h), step: 0.5, unit: 'mm' })
+    const lab = labelAt(x, y)
+    if (lab < 0) continue
+    const t = `P${i + 1}  ${fmtT(tempAt(x, y, lab))}  ${fmtV(Math.hypot(...velAt(x, y, lab)))}`
+    const w = s.textWidth(t, { size: tx * 0.8 })
+    const left = x + tx * 2 + w > F.x + F.w
+    probes.push({ x, y, t })
+    clear.push({ x: left ? x - tx * 2 - w : x + tx * 0.9, y: y - tx * 1.05, w: w + tx * 1.1, h: tx * 2.1 })
+  }
+  const roomTexts: { t: string; x: number; y: number; size: number }[] = []
+  if (labels > 0) for (const i of live) {
+    const r = rooms[i], t = labels === 2 ? `${FN_NAME[r.fn]}  ${r.area.toFixed(1)} m²` : FN_NAME[r.fn]
+    const size = Math.min(tx * 0.75, Math.sqrt(r.area) * mm * 0.09)
+    if (size < 0.8) continue
+    const w = s.textWidth(t, { size }) + size * 0.8, h = size * 2
+    let spot: Pt | null = null
+    for (const [u, v] of [[0.5, 0.5], [0.5, 0.35], [0.5, 0.65], [0.35, 0.5], [0.65, 0.5], [0.5, 0.2], [0.5, 0.8], [0.3, 0.3], [0.7, 0.7], [0.3, 0.7], [0.7, 0.3]]) {
+      const c = bilin(r.ins, u, v)
+      const win: Poly = [[c[0] - w / 2, c[1] - h / 2], [c[0] + w / 2, c[1] - h / 2], [c[0] + w / 2, c[1] + h / 2], [c[0] - w / 2, c[1] + h / 2], [c[0] - w / 2, c[1] - h / 2]]
+      const pts: Pt[] = [...win.slice(0, 4), c, [c[0], c[1] - h / 2], [c[0], c[1] + h / 2]]
+      const free = pts.every((p) => inPoly(r.ins, p[0], p[1])) && !r.items.some((it) => it.solid && (pts.some((p) => inPoly(it.fp, p[0], p[1])) || it.fp.some((p) => inPoly(win, p[0], p[1]))))
+      if (free) { spot = c; break }
+    }
+    if (!spot) continue
+    if (planC.toLowerCase() !== '#ffffff') clear.push({ x: spot[0] - w / 2, y: spot[1] - h / 2, w, h }) // white text sits on the colour
+    roomTexts.push({ t, x: spot[0], y: spot[1] + size * 0.5, size })
+  }
+
+  // ================================================================ colour scale
+  let vTop = 0, tMin = Infinity, tMax = -Infinity
+  const temps: number[] = [], speeds: number[] = []
+  for (let k = 0; k < nx * ny; k++) {
+    if (label[k] < 0 || label[k] === OUT) continue
+    const t = TF[k], sp = Math.hypot(UF[k], VF[k]) / flow
+    temps.push(t); speeds.push(sp)
+    if (t < tMin) tMin = t; if (t > tMax) tMax = t; if (sp > vTop) vTop = sp
+  }
+  temps.sort((a, b) => a - b); speeds.sort((a, b) => a - b)
+  const q = (a: number[], f: number) => a[Math.min(a.length - 1, Math.floor(a.length * f))] ?? 0
+  const vRef = Math.max(1e-6, q(speeds, 0.97))
+  let lo = bySpeed ? 0 : cLo, hi = bySpeed ? niceUp(vRef) : cHi
+  if (!bySpeed && autoScale) { lo = q(temps, 0.01); hi = q(temps, 0.985) }
+  if (hi - lo < 1e-6) hi = lo + (bySpeed ? 0.1 : 1)
+  const offAt = (x: number, lab: number) => {
+    if (!bandOff.length || lab < 0) return 0
+    const b = bandOff[clamp(Math.floor(((x - F.x) / F.w) * bandOff.length), 0, bandOff.length - 1)]
+    if (lab === OUT) return b.out
+    if (lab < R) return b.off[lab]
+    const pt = ports[lab - R]
+    return (b.off[pt.a] + b.off[pt.b]) / 2
+  }
+  const unitAt = (x: number, y: number, lab: number) => {
+    const v = bySpeed ? Math.hypot(...velAt(x, y, lab)) : tempAt(x, y, lab) + offAt(x, lab)
+    return v === v ? (v - lo) / (hi - lo) : 0.5
+  }
+
+  // ================================================================ colour field, built from lines
+  const colours = Array.from({ length: steps }, (_, i) => rampAt(ramp, steps === 1 ? 0.5 : i / (steps - 1)))
+  const toneW = solid ? gapP * 1.25 : penW
+  const tones = (prefix: string, w: number) => {
+    const L: ReturnType<typeof s.layer>[] = []
+    return (k: number) => (L[k] ??= s.layer(`${prefix} ${String(k + 1).padStart(2, '0')}`, { color: colours[k], width: w }))
+  }
+  const stepOf = (u: number, li: number) => {
+    if (beyond && u > 1) return -1
+    const c = u < 0 ? 0 : u > 1 ? 1 : u
+    const th = 0.5 + blend * (((li * 0.6180339887) % 1) - 0.5)
+    return Math.max(0, Math.min(steps - 1, Math.floor(c * (steps - 1) + th)))
+  }
+  const hasField = view !== 1
+  let runs = 0
+  if (hasField) {
+    const order: { k: number; p: Pt[]; key: number }[] = []
+    const n = Math.max(1, Math.round(F.h / gapP)), dy = F.h / n, inset = toneW / 2
+    const ds = Math.max(0.3, Math.min(cs / 2, 1.5))
+    for (let li = 0; li < n; li++) {
+      const y = F.y + (li + 0.5) * dy, bnd = band(y)
+      const cuts: Pt[] = clear.filter((c) => y > c.y && y < c.y + c.h).map((c) => [c.x, c.x + c.w] as Pt)
+      for (const m of solidBand[bnd]) { const sp = spanAt(solids[m], y); if (sp) cuts.push(sp) }
+      cuts.sort((a, b) => a[0] - b[0])
+      for (const m of airBand[bnd]) {
+        const sp = spanAt(airPolys[m].p, y), lab = airPolys[m].lab
+        if (!sp) continue
+        // the doorway poly overlaps its rooms by a hair; keep each span only where it is
+        for (const [xa, xb] of subtract(sp[0] + (lab < R ? inset : 0), sp[1] - (lab < R ? inset : 0), cuts)) {
+          if (xb - xa < 0.05) continue
+          const m2 = Math.max(1, Math.ceil((xb - xa) / ds))
+          let k0 = stepOf(unitAt(xa, y, lab), li), x0 = xa
+          for (let i = 1; i <= m2; i++) {
+            const x = xa + ((xb - xa) * i) / m2
+            const k = i === m2 ? -2 : stepOf(unitAt(x, y, lab), li)
+            if (k === k0) continue
+            let xe = xb
+            if (i < m2) {
+              let a = x - (xb - xa) / m2, b = x
+              for (let it = 0; it < 4; it++) { const c = (a + b) / 2; if (stepOf(unitAt(c, y, lab), li) === k0) a = c; else b = c }
+              xe = (a + b) / 2
+            }
+            if (k0 >= 0 && xe > x0) order.push({ k: k0, p: [[x0, y], [xe, y]], key: (y - F.y) / F.h })
+            x0 = xe; k0 = k
+          }
+        }
+      }
+    }
+    // outside: the same line fill as inside, its colour fading towards white as the spilled air mixes away
+    const LV = 14, outRuns: { k: number; l: number; p: Pt[]; key: number }[] = []
+    if (openPorts.length) {
+      const piece = Math.max(0.3, Math.min(cs / 2, 1.2))
+      const mouths = openPorts.map((o) => [[o.P[0] + o.d[0] * o.s0 + o.n[0] * o.depth, o.P[1] + o.d[1] * o.s0 + o.n[1] * o.depth], [o.P[0] + o.d[0] * o.s1 + o.n[0] * o.depth, o.P[1] + o.d[1] * o.s1 + o.n[1] * o.depth]] as [Pt, Pt])
+      const mouthT = openPorts.map((o, oi) => { const m = (o.s0 + o.s1) / 2, f = o.depth + 0.5 * Math.max(cw, ch), x = o.P[0] + o.d[0] * m + o.n[0] * f, y = o.P[1] + o.d[1] * m + o.n[1] * f, v = tempAt(x, y, o.room); return v === v ? v : bal.T[o.room] + 0 * oi })
+      for (let li = 0; li < n; li++) {
+        const y = F.y + (li + 0.5) * dy, j = Math.floor((y - F.y) / ch)
+        if (j < 0 || j >= ny) continue
+        const th = 0.5 + blend * ((((li + 7) * 0.7548776662) % 1) - 0.5)
+        // cells of outside air, and the part-cells between them and the facade; then the building is cut out exactly
+        const isOut = (ii: number, jj: number) => ii >= 0 && jj >= 0 && ii < nx && jj < ny && label[jj * nx + ii] === OUT
+        const cand = (ii: number) => isOut(ii, j) || (label[j * nx + ii] < 0 && (isOut(ii - 1, j) || isOut(ii + 1, j) || isOut(ii, j - 1) || isOut(ii, j + 1) || isOut(ii - 1, j - 1) || isOut(ii + 1, j + 1) || isOut(ii - 1, j + 1) || isOut(ii + 1, j - 1)))
+        const cutsB = [...bldBand[band(y)].map((n) => bld[n]).filter((b) => y >= b[1] && y <= b[3]).map((b) => [b[0], b[2]] as Pt),
+          ...revealExt.map((p) => spanAt(p, y)).filter((s2): s2 is Pt => !!s2)].sort((a, b) => a[0] - b[0])
+        const merged: Pt[] = []
+        for (const c of cutsB) { const l2 = merged[merged.length - 1]; if (l2 && c[0] <= l2[1]) l2[1] = Math.max(l2[1], c[1]); else merged.push([c[0], c[1]]) }
+        let i = 0
+        while (i < nx) {
+          if (!cand(i)) { i++; continue }
+          const i0 = i
+          while (i < nx && cand(i)) i++
+          const xa0 = F.x + i0 * cw, xb0 = F.x + i * cw
+          for (const [xa, xb] of subtract(xa0, xb0, merged)) {
+          const m = Math.max(1, Math.round((xb - xa) / piece))
+          let run: { k: number; l: number; x0: number; x1: number } | null = null
+          const flush = () => { if (run) outRuns.push({ k: run.k, l: run.l, p: [[run.x0, y], [run.x1, y]], key: (y - F.y) / F.h }); run = null }
+          for (let pc = 0; pc < m; pc++) {
+            const x0 = xa + ((xb - xa) * pc) / m, x1 = xa + ((xb - xa) * (pc + 1)) / m, xm = (x0 + x1) / 2
+            const cg = j * nx + clamp(Math.floor((xm - F.x) / cw), 0, nx - 1), oi = nearO[cg], dn = oi >= 0 ? clamp(segDist(mouths[oi][0], mouths[oi][1], xm, y) / (1.5 * mm), 0, 1) : 1
+            let Tv = tempAt(xm, y, OUT)
+            if (oi >= 0 && dn < 1) { const w = dn * dn * (3 - 2 * dn); Tv = mouthT[oi] * (1 - w) + Tv * w } // at the mouth, the room's colour carries on
+            const ref = bySpeed ? vRef * 0.5 : Math.max(0.3, 0.14 * (hi - lo)), dv = bySpeed ? Math.hypot(...velAt(xm, y, OUT)) : Math.abs(Tv - Tout)
+            const mouthA = oi >= 0 && dn < 1 ? 1 - dn * dn * (3 - 2 * dn) : 0 // eases from full colour at the mouth
+            const a = Math.max(clamp(dv / ref, 0, 1) ** 0.8, mouthA), l = Math.floor((1 - a) * LV + th)
+            const u = bySpeed ? unitAt(xm, y, OUT) : (Tv + offAt(xm, OUT) - lo) / (hi - lo)
+            const k = stepOf(u, li)
+            if (l >= LV || k < 0) { flush(); continue }
+            if (run && run.k === k && run.l === l) run.x1 = x1
+            else { flush(); run = { k, l, x0, x1 } }
+          }
+          flush()
+          }
+        }
+      }
+    }
+    const tone = tones('Field', toneW)
+    for (let k = 0; k < steps; k++) for (const r of order) if (r.k === k) { tone(k).add(r.p, { key: r.key }); runs++ }
+    const fadeL = new Map<number, ReturnType<typeof s.layer>>()
+    for (const r of outRuns.sort((a, b) => a.k * LV + a.l - (b.k * LV + b.l))) {
+      const id = r.k * LV + r.l
+      let L = fadeL.get(id)
+      if (!L) { L = s.layer(`Field outside ${String(r.k + 1).padStart(2, '0')} · fade ${r.l}`, { color: rampAt([colours[r.k], '#ffffff'], r.l / LV), width: toneW }); fadeL.set(id, L) }
+      L.add(r.p, { key: r.key }); runs++
+    }
+  }
+
+  // ================================================================ arrows on a grid
+  // arrows stay off the people so the figures read
+  const bodies = people.map((pp) => pp.kind === 'lie' ? [pp.p, lerp(pp.p, pp.q, 0.95)] as [Pt, Pt] : [pp.p, pp.p] as [Pt, Pt])
+  const pCell = Math.max(2 * mm, 1), pGrid = new Map<string, number[]>()
+  bodies.forEach(([a, b], i) => { const x0 = Math.floor((Math.min(a[0], b[0]) - 0.6 * mm) / pCell), x1 = Math.floor((Math.max(a[0], b[0]) + 0.6 * mm) / pCell), y0 = Math.floor((Math.min(a[1], b[1]) - 0.6 * mm) / pCell), y1 = Math.floor((Math.max(a[1], b[1]) + 0.6 * mm) / pCell)
+    for (let gx = x0; gx <= x1; gx++) for (let gy = y0; gy <= y1; gy++) { const k = gx + ',' + gy; const l = pGrid.get(k); if (l) l.push(i); else pGrid.set(k, [i]) } })
+  const nearPerson = (x: number, y: number) => (pGrid.get(Math.floor(x / pCell) + ',' + Math.floor(y / pCell)) ?? []).some((i) => segDist(bodies[i][0], bodies[i][1], x, y) < (people[i].kind === 'lie' ? 0.38 : people[i].kind === 'walk' || people[i].kind === 'stand' ? 0.4 : 0.5) * mm * people[i].sc)
+  let arrows = 0
+  if (view !== 2) {
+    const gridA = Math.max(minGrid, Math.min(Math.sqrt(meanArea) / perRoom, Math.max(F.w, F.h) / 45))
+    const ca = Math.max(1, Math.round(F.w / gridA)), ra = Math.max(1, Math.round(F.h / gridA))
+    const gx = F.w / ca, gy = F.h / ra, gm = Math.min(gx, gy)
+    const tone = view === 1 ? tones('Arrows', arrowW) : null
+    const black = view === 0 ? s.layer('Arrows', { color: arrowC, width: arrowW }) : null
+    const list: { k: number; p: Pt[]; key: number }[] = []
+    for (let j = 0; j < ra; j++) for (let i = 0; i < ca; i++) {
+      const x = F.x + (i + 0.5) * gx, y = F.y + (j + 0.5) * gy
+      const lab = labelAt(x, y)
+      if (lab < 0 || inClear(x, y) || nearPerson(x, y) || inReveal(x, y)) continue
+      const [vx, vy] = velAt(x, y, lab), sp = Math.hypot(vx, vy)
+      if (!(sp === sp)) continue
+      if (lab === OUT) { // outside, arrows only where a plume shows
+        const cg = gridLab(x, y) === OUT ? Math.floor((y - F.y) / ch) * nx + Math.floor((x - F.x) / cw) : -1
+        if (cg < 0 || Math.abs(tempAt(x, y, OUT) - Tout) < 0.12 * (hi - lo)) continue
+      }
+      const dx = sp > 1e-9 ? vx / sp : 1, dy = sp > 1e-9 ? vy / sp : 0
+      const f = Math.pow(Math.min(1, sp / vRef), evenness)
+      let L = gm * (shortest + (longest - shortest) * f)
+      const ok = (l: number) => {
+        for (const t of [-0.5, -0.25, 0.25, 0.5]) {
+          const px = x + dx * l * t, py = y + dy * l * t, pl = labelAt(px, py)
+          if (nearPerson(px, py) || inReveal(px, py) || pl < 0 || !(compat(pl, lab) || (pl >= R && lab >= R && (dA[pl - R] === dA[lab - R] || dA[pl - R] === dB[lab - R] || dB[pl - R] === dA[lab - R] || dB[pl - R] === dB[lab - R]))) || inClear(px, py)) return false
+        }
+        return true
+      }
+      for (let n = 0; n < 8 && !ok(L); n++) L *= 0.72
+      if (!ok(L)) continue
+      const k = view === 1 ? stepOf(unitAt(x, y, lab), (i * 7 + j * 13) % 97) : 0
+      if (k < 0) continue
+      list.push({ k, p: arrow(x, y, dx, dy, L, Math.min(L * 0.75, gm * headS * (0.45 + 0.55 * f)), filled, arrowW), key: 1 + j / ra })
+      arrows++
+    }
+    if (black) for (const a of list) black.add(a.p, { key: a.key })
+    if (tone) for (let k = 0; k < steps; k++) for (const a of list) if (a.k === k) tone(k).add(a.p, { key: a.key })
+  }
+
+  // ================================================================ walls, furniture, vents, labels
+  const ink = s.layer('Lines and text', { color: lineC, width: lineW })
+  const put = (t: string, x: number, y: number, size = tx, align: 'left' | 'centre' | 'right' = 'left') => ink.add(s.text(t, x, y, { size, align }))
+  const plan = s.layer('Plan lines (furniture, people, vents)', { color: planC, width: planW })
+  const plc = hasField ? plan : ink // white lines need the colour under them
+  const planFine = s.layer('Plan lines · fine (hidden services, swings)', { color: hasField ? planC : lineC, width: Math.max(0.08, planW * 0.55) })
+  // people, drawn like an illustrator's plan figures; furniture under them is hidden
+  const figs = people.map((pp) => person(pp.kind, pp.p, pp.q, mm, rnd, pp.sc, false))
+  const pm = figs.flatMap((fg) => fg.mask).map((m) => ({ m, b: bbox(m) }))
+  const mCell = Math.max(2 * mm, 1), mGrid = new Map<string, number[]>()
+  pm.forEach(({ b }, n) => { for (let gx = Math.floor(b[0] / mCell); gx <= Math.floor(b[2] / mCell); gx++) for (let gy = Math.floor(b[1] / mCell); gy <= Math.floor(b[3] / mCell); gy++) { const k = gx + ',' + gy; const l = mGrid.get(k); if (l) l.push(n); else mGrid.set(k, [n]) } })
+  const hidden = (l: Poly): Poly[] => {
+    const lb = bbox(l), cand = new Set<number>()
+    if ((lb[2] - lb[0]) / mCell * ((lb[3] - lb[1]) / mCell) < 400) for (let gx = Math.floor(lb[0] / mCell); gx <= Math.floor(lb[2] / mCell); gx++) for (let gy = Math.floor(lb[1] / mCell); gy <= Math.floor(lb[3] / mCell); gy++) for (const n of mGrid.get(gx + ',' + gy) ?? []) cand.add(n)
+    else pm.forEach((_, n) => cand.add(n))
+    const near = [...cand].map((n) => pm[n]).filter(({ b }) => b[0] < lb[2] && b[2] > lb[0] && b[1] < lb[3] && b[3] > lb[1])
+    if (!near.length) return [l]
+    const out: Poly[] = []
+    let cur: Pt[] = []
+    for (let i = 0; i < l.length; i++) {
+      const n = i ? Math.max(1, Math.ceil(dist(l[i - 1], l[i]) / 0.15)) : 1
+      for (let k = i ? 1 : 0; k <= (i ? n : 0); k++) {
+        const pt = i ? lerp(l[i - 1], l[i], k / n) : l[0]
+        if (near.some(({ m, b }) => pt[0] > b[0] && pt[0] < b[2] && pt[1] > b[1] && pt[1] < b[3] && inPoly(m, pt[0], pt[1]))) { if (cur.length > 1) out.push(cur); cur = [] }
+        else if (k === n || !cur.length) cur.push(pt)
+      }
+    }
+    if (cur.length > 1) out.push(cur)
+    return out
+  }
+  if (furn > 0) {
+    const dash = Math.max(0.3, dashM * mm)
+    for (const r of rooms) for (const it of r.items) for (const l0 of it.lines) for (const l of hidden(l0)) for (const p of furn === 1 ? dashed(l, dash, dash * 0.7) : [l]) plc.add(p)
+  }
+  if (showVents) for (const r of rooms) {
+    const z = Math.max(0.6, 0.12 * mm)
+    if (r.vent) {
+      const [px, py] = r.vent.at, [dx, dy] = r.vent.dir, cx = px + dx * z * 1.4, cy = py + dy * z * 1.4
+      plc.add([[cx - z, cy - z], [cx + z, cy - z], [cx + z, cy + z], [cx - z, cy + z], [cx - z, cy - z]]).add([[cx - z, cy - z], [cx + z, cy + z]]).add([[cx + z, cy - z], [cx - z, cy + z]])
+    }
+    if (r.extract) { const [cx, cy] = r.extract; plc.add([[cx - z, cy - z], [cx + z, cy - z], [cx + z, cy + z], [cx - z, cy + z], [cx - z, cy - z]]).add(circle(cx, cy, z * 0.7, 16)) }
+  }
+  // ---------------------------------------------------------------- walls: a thin grey line on every wall face; doors and windows are only
+  // holes; outer walls as thick as inner ones; retrofitted rooms wrapped in external insulation (one clean offset band)
+  const wallInk = s.layer('Walls · outline', { color: wallC, width: wallLW })
+  const rect = (p: Poly) => { const b = box([p]); return { x0: b.x, y0: b.y, x1: b.x + b.w, y1: b.y + b.h } }
+  const liveR = live.filter((i) => !rooms[i].dead)
+  const wallG = orthoWalls(liveR.map((i) => rect(grow(rooms[i].q, gOut))), liveR.map((i) => rect(rooms[i].ins)),
+    [...doors.map((d) => rect(d.poly)), ...openings.map((o) => rect(o.poly))], liveR.filter(isRetro).map((i) => rect(grow(rooms[i].q, gOut))), retroDw.size ? insMm : 0)
+  if (wallLine) for (const l of wallG.walls) wallInk.add(l)
+  // windows: the parapet below, as two lines across the hole (inner and outer face); front doors: the inner line only
+  if (wallLine) for (const o of openings) {
+    const at = (al: number, of: number): Pt => [o.P[0] + o.d[0] * al + o.n[0] * of, o.P[1] + o.d[1] * al + o.n[1] * of]
+    wallInk.add([at(o.s0, -gOut), at(o.s1, -gOut)])
+    if (o.kind === 'win') wallInk.add([at(o.s0, gOut), at(o.s1, gOut)])
+  }
+  if (retroDw.size) {
+    for (const l of wallG.outer) wallInk.add(l)
+    const per = insMm * 0.9, amp = insMm * 0.36
+    for (const l of wallG.centre) { // a zig-zag that follows the band round its corners
+      const segL = l.slice(1).map((q2, k) => dist(l[k], q2)), total = segL.reduce((a, b) => a + b, 0)
+      const nZ = Math.max(2, Math.round(total / (per / 2))), pts: Pt[] = []
+      let seg = 0, s0 = 0
+      for (let k = 0; k <= nZ; k++) {
+        const sAt = (total * k) / nZ
+        while (seg < segL.length - 1 && s0 + segL[seg] < sAt - 1e-9) { s0 += segL[seg]; seg++ }
+        const A = l[seg], Bp = l[seg + 1], L = segL[seg] || 1, f = clamp((sAt - s0) / L, 0, 1), ux = (Bp[0] - A[0]) / L, uy = (Bp[1] - A[1]) / L
+        const z = k === 0 || k === nZ ? 0 : k % 2 ? amp : -amp
+        pts.push([A[0] + (Bp[0] - A[0]) * f - uy * z, A[1] + (Bp[1] - A[1]) * f + ux * z])
+      }
+      wallInk.add(pts)
+    }
+  }
+  // ---------------------------------------------------------------- retrofit: ventilation unit and ducts, underfloor loops
+  if (retroDw.size) {
+    const dashF = Math.max(0.4, 0.15 * mm)
+    for (const i of live) {
+      if (!isRetro(i) || rooms[i].dead) continue
+      const r = rooms[i]
+      if (showLoops) { // underfloor heating: a serpentine under the floor, drawn hidden (dashed)
+        const pad = 0.35 * mm, q = insetQuad(r.ins, [pad, pad, pad, pad])
+        if (q) {
+          const W = dist(q[0], q[1]), D = dist(q[1], q[2]), along = W >= D, nRow = Math.max(2, Math.round((along ? D : W) / (0.45 * mm)) + 1), path: Pt[] = []
+          for (let k = 0; k < nRow; k++) { const v = k / (nRow - 1), a = k % 2 ? [1, 0] : [0, 1]; for (const u of a) path.push(along ? bilin(q, u, v) : bilin(q, v, u)) }
+          for (const l of hidden(path)) for (const x of dashed(l, dashF, dashF * 0.8)) planFine.add(x)
+        }
+      }
+    }
+    if (showDucts) for (const g of retroDw) {
+      const m = groups.get(g)!.filter((i) => !rooms[i].dead), home = m.find((i) => rooms[i].fn === BAT) ?? m.find((i) => rooms[i].fn === KIT) ?? m[0]
+      if (home === undefined) continue
+      const c = bilin(rooms[home].ins, 0.5, 0.5), hw = 0.32 * mm, hh = 0.2 * mm
+      const unit: Poly = [[c[0] - hw, c[1] - hh], [c[0] + hw, c[1] - hh], [c[0] + hw, c[1] + hh], [c[0] - hw, c[1] + hh], [c[0] - hw, c[1] - hh]]
+      for (const x of dashed(unit, dashF * 0.6, dashF * 0.5)) planFine.add(x)
+      planFine.add([[c[0] - hw, c[1] - hh], [c[0] + hw, c[1] + hh]]).add([[c[0] + hw, c[1] - hh], [c[0] - hw, c[1] + hh]])
+      for (const i of m) for (const tg of [rooms[i].vent?.at, rooms[i].extract].filter((x): x is Pt => !!x)) {
+        for (const x of dashed([c, [tg[0], c[1]], tg], dashF, dashF * 0.8)) planFine.add(x)
+      }
+    }
+  }
+  if (yearsB.length) yearsB.forEach((y, b) => { const x = F.x + ((b + 0.5) / yearsB.length) * F.w; if (b % Math.max(1, Math.ceil(yearsB.length / 12)) === 0 || b === yearsB.length - 1) put(String(y), x, F.y + tx * 1.4, tx * 0.7, 'centre') })
+  for (const fg of figs) { for (const l of fg.out) plc.add(l); for (const l of fg.fine) planFine.add(l) }
+  for (const rt of roomTexts) plc.add(s.text(rt.t, rt.x, rt.y, { size: rt.size, align: 'centre' }))
+  probes.forEach((p, i) => {
+    const r = tx * 0.6, c = clear[i]
+    ink.add([[p.x - r, p.y], [p.x + r, p.y]]).add([[p.x, p.y - r], [p.x, p.y + r]])
+    put(p.t, c.x + tx * 0.5, p.y + tx * 0.4, tx * 0.8)
+  })
+
+  // ================================================================ frame and scale bars (metres)
+  ink.add([[F.x, F.y], [F.x + F.w, F.y], [F.x + F.w, F.y + F.h], [F.x, F.y + F.h], [F.x, F.y]])
+  if (axes) {
+    const unitPerMm = 1 / mm
+    const major = niceStep((Math.max(F.w, F.h) * unitPerMm) / 10), dec = Math.max(0, -Math.floor(Math.log10(major) + 1e-9))
+    const ticks = (len: number, at: (p: number, long: number, label: string | null) => void) => {
+      const n = Math.floor((len * unitPerMm) / (major / 10) + 1e-6)
+      for (let i = 0; i <= n; i++) at((i * major) / 10 / unitPerMm, i % 10 === 0 ? tx * 1.1 : i % 5 === 0 ? tx * 0.75 : tx * 0.4, i % 10 === 0 ? ((i / 10) * major).toFixed(dec) : null)
+    }
+    ticks(F.w, (p, l, t) => {
+      const x = F.x + p
+      ink.add([[x, F.y], [x, F.y - l]]).add([[x, F.y + F.h], [x, F.y + F.h + l]])
+      if (t !== null) { put(t, x, F.y - tx * 1.6, tx * 0.85, 'centre'); put(t, x, F.y + F.h + tx * 2.5, tx * 0.85, 'centre') }
+    })
+    ticks(F.h, (p, l, t) => {
+      const y = F.y + F.h - p
+      ink.add([[F.x, y], [F.x - l, y]]).add([[F.x + F.w, y], [F.x + F.w + l, y]])
+      if (t !== null && p > 0) { put(t, F.x - tx * 1.6, y + tx * 0.42, tx * 0.85, 'right'); put(t, F.x + F.w + tx * 1.6, y + tx * 0.42, tx * 0.85) }
+    })
+    put('m', F.x - tx * 1.6, F.y + F.h + tx * 0.9, tx * 0.85, 'right')
+  }
+
+  // ================================================================ legend
+  const unit = bySpeed ? 'm/s' : '°C'
+  const stepL = niceStep((hi - lo) / 7), decL = Math.max(0, -Math.floor(Math.log10(stepL) + 1e-9))
+  const toneL = tones(view === 1 ? 'Arrows' : 'Field', view === 1 ? arrowW : toneW)
+  const barPitch = view === 1 ? Math.max(arrowW, 0.5) : gapP
+  const top = bySpeed ? vTop : tMax, bot = bySpeed ? 0 : tMin
+  const fmtL = (v: number) => (bySpeed ? v.toFixed(Math.max(2, decL)) : v.toFixed(Math.max(1, decL)))
+  if (legend === 1) {
+    const x = F.x + F.w + ax + tx * 0.6, w = tx * 2, y = F.y + tx * 3, h = F.h - tx * 6, n = Math.round(h / barPitch)
+    for (let i = 0; i < n; i++) { const u = 1 - (i + 0.5) / n, yy = y + ((i + 0.5) * h) / n; toneL(stepOf(u, i)).add([[x + toneW / 2, yy], [x + w - toneW / 2, yy]], { key: 2 }) }
+    ink.add([[x, y], [x + w, y], [x + w, y + h], [x, y + h], [x, y]])
+    for (let v = Math.ceil(lo / stepL - 1e-6) * stepL; v <= hi + 1e-6; v += stepL) {
+      const yy = y + h * (1 - (v - lo) / (hi - lo))
+      ink.add([[x + w, yy], [x + w + tx * 0.5, yy]]); put(fmtL(v), x + w + tx * 0.9, yy + tx * 0.42, tx * 0.85)
+    }
+    const tri = (cy: number, d: number) => ink.add([[x, cy + d * 0.5 * tx], [x + tx, cy + d * 0.5 * tx], [x + tx / 2, cy - d * 0.5 * tx], [x, cy + d * 0.5 * tx]])
+    tri(y - tx * 1.3, 1); put(fmtL(top), x + tx * 1.5, y - tx * 0.9, tx * 0.85)
+    tri(y + h + tx * 1.5, -1); put(fmtL(bot), x + tx * 1.5, y + h + tx * 1.9, tx * 0.85)
+    put(unit, x, F.y + tx * 0.6, tx * 0.85)
+  }
+  let yy = F.y + F.h + (axes ? tx * 3.6 : 0)
+  if (legend === 2) {
+    const x = F.x, w = F.w, y = yy + tx * 0.8, h = tx * 2, n = Math.round(w / barPitch)
+    for (let i = 0; i < n; i++) { const xx = x + ((i + 0.5) * w) / n; toneL(stepOf((i + 0.5) / n, i)).add([[xx, y + toneW / 2], [xx, y + h - toneW / 2]], { key: 2 }) }
+    ink.add([[x, y], [x + w, y], [x + w, y + h], [x, y + h], [x, y]])
+    for (let v = Math.ceil(lo / stepL - 1e-6) * stepL; v <= hi + 1e-6; v += stepL) {
+      const xx = x + (w * (v - lo)) / (hi - lo)
+      ink.add([[xx, y + h], [xx, y + h + tx * 0.5]]); put(fmtL(v), xx, y + h + tx * 1.7, tx * 0.85, 'centre')
+    }
+    put(unit, x - tx * 0.8, y + h / 2 + tx * 0.4, tx * 0.85, 'right')
+    yy += legH
+  }
+
+  // ================================================================ the record: one bar per year, 1880 to 2025
+  if (stripes) {
+    const x = F.x, w = F.w / RECORD_C.length, y = yy + tx * 2.2, h = tx * 2.6
+    const rLo = Math.min(...RECORD_C), rHi = Math.max(...RECORD_C)
+    const pitch = Math.max(0.3, Math.min(barPitch, w)), per = Math.max(1, Math.round(w / pitch))
+    RECORD_C.forEach((v, i) => {
+      if (playing && REC0 + i > yearNow + 0.5) return
+      for (let k = 0; k < per; k++) {
+        const xx = x + (i + (k + 0.5) / per) * w
+        toneL(Math.max(0, Math.min(steps - 1, Math.round(((v - rLo) / (rHi - rLo)) * (steps - 1))))).add([[xx, y + toneW / 2], [xx, y + h - toneW / 2]], { key: 3 + i / 1000 })
+      }
+    })
+    ink.add([[x, y], [x + F.w, y], [x + F.w, y + h], [x, y + h], [x, y]])
+    put(String(REC0), x, y + h + tx * 1.6, tx * 0.85); put(String(REC1), x + F.w, y + h + tx * 1.6, tx * 0.85, 'right')
+    put('GLOBAL MEAN TEMPERATURE, ONE BAR PER YEAR (NASA GISTEMP)', x + F.w / 2, y + h + tx * 1.6, tx * 0.7, 'centre')
+    if (fromRecord) {
+      const xm = x + (yearNow - REC0 + 0.5) * w, t = `${Math.round(yearNow)}  ${recAt(yearNow) < 0 ? '' : '+'}${recAt(yearNow).toFixed(2)} °C`
+      ink.add([[xm - tx * 0.4, y - tx * 0.9], [xm + tx * 0.4, y - tx * 0.9], [xm, y - tx * 0.15], [xm - tx * 0.4, y - tx * 0.9]])
+      const tw = s.textWidth(t, { size: tx * 0.85 })
+      if (xm + tx + tw > x + F.w) put(t, xm - tx * 1.1, y - tx * 0.3, tx * 0.85, 'right'); else put(t, xm + tx * 0.8, y - tx * 0.3, tx * 0.85)
+    }
+    yy += recH
+  }
+  const tMed = (() => { const v = live.filter((i) => !rooms[i].dead).map((i) => bal.T[i]).sort((a, b) => a - b); return v[Math.floor(v.length / 2)] ?? airBase })()
+  const nOpen = openPorts.length, hhmm = `${String(Math.floor(hod(hourT))).padStart(2, '0')}:${String(Math.round((hod(hourT) % 1) * 60)).padStart(2, '0')}`
+  if (caption) {
+    const c = [`${live.length} ROOMS IN ${groups.size} DWELLINGS${K ? `, ${K} COURTYARDS` : ''}`, ...(dayOn ? [hhmm] : []), `OUTSIDE ${Tout.toFixed(1)} °C${warm ? ` (${warm >= 0 ? '+' : ''}${warm.toFixed(2)}${exaggerate !== 1 ? ` x${exaggerate}` : ''})` : ''}`,
+      ...(balanceOn ? [`ROOMS ${fmtT(tMed)} MEDIAN`] : []), `HEATING ${radOn && bal.Q.some((q) => q > 1) ? 'ON' : 'OFF'}`, ...(openings.length ? [`${nOpen} OF ${openings.length} WINDOWS AND DOORS OPEN`] : []),
+      ...(retroDw.size ? [`${retroDw.size} OF ${dwIds.length} DWELLINGS RETROFITTED`] : []), ...(yearsB.length ? [`YEARS ${yearsB[0]}–${yearsB[yearsB.length - 1]}, GLOBAL RECORD${exaggerate !== 1 ? ` x${exaggerate}` : ''}`] : []), `MAX ${fmtV(vTop)}`, `SCALE 1:${Math.round(1000 / mm)}`, `T+${fmtTime(simSteps * dt)}`].join('   /   ')
+    let size = tx * 0.8
+    const w = s.textWidth(c, { size })
+    if (w > F.w) size *= F.w / w
+    put(c, F.x, yy + tx * 1.9, size)
+  }
+
+  // ================================================================ log
+  const fnCount = [0, 0, 0, 0, 0]
+  for (const i of live) fnCount[rooms[i].fn]++
+  s.log(`${R} rooms (${fnCount.map((n, f) => `${n} ${FN_NAME[f].toLowerCase()}`).join(', ')}) in ${groups.size} dwellings · ${doors.length} doors · ${K} courtyards · scale 1:${Math.round(1000 / mm)}`)
+  if (skipped) s.log(`${skipped} rooms found no place next to their flat and were left out`)
+  s.log(`room types: ${types.map((ts, f) => `${FN_NAME[f].toLowerCase()} ${ts.map((x) => `${x.w.toFixed(2)}×${x.d.toFixed(2)}`).join(', ')}`).join(' · ')} m`)
+  if (comps > 1) s.log(`the plan falls into ${comps} parts that no door joins (courtyards or narrow walls in between)`)
+  if (clashes) s.log(`${clashes} kitchens still back to back with a neighbour's kitchen`)
+  s.log(`${nx} × ${ny} cells, ${Math.round(simSteps)} steps (${fmtTime(simSteps * dt)} of real time) · outside ${Tout.toFixed(1)} °C, rooms ${bal.T.filter((_, i) => !rooms[i].dead).reduce((a, b) => Math.min(a, b), 99).toFixed(1)} to ${bal.T.filter((_, i) => !rooms[i].dead).reduce((a, b) => Math.max(a, b), -99).toFixed(1)} °C, ${openPorts.length} open · field ${tMin.toFixed(1)} to ${tMax.toFixed(1)} °C (median ${q(temps, 0.5).toFixed(1)}) · fastest ${fmtV(vTop)}`)
+  const over = temps.filter((t) => t > hi).length / Math.max(1, temps.length)
+  if (!bySpeed) s.log(`${Math.round(over * 100)}% of the air is above the scale${beyond ? ' (bare paper)' : ''}`)
+  s.log(`${arrows} arrows · ${runs} colour runs in ${hasField ? steps : 0} steps · ${Date.now() - t0} ms`)
+  if (cut) s.log('Stopped the simulation early to stay inside the 8 s limit: lower Air · simulation effort or turnovers.')
+})
+
+// ==================================================================== the air, in plan
+interface PlanSpec {
+  nx: number; ny: number; R: number; label: Int32Array; dA: Int32Array; dB: Int32Array; cold: Uint8Array
+  src: Float32Array; jets: { cells: number[]; vx: number; vy: number }[]; heat: { cells: number[]; T: number; rate: number }[]
+  supply: number[]; supT: number[]; Tinit: Float32Array; Tw: Float32Array; target: Float32Array; OUT: number; sponge: Float32Array; Tout: number; wind: Pt
+  swirl: number; seed: number
+}
+
+/** Semi-Lagrangian solver on a staggered grid, with walls between rooms that may be thinner than a cell: a face is open
+ *  only between cells of the same room, or between a room and its own doorway. Cells 1..nx, 1..ny inside a border;
+ *  u = left face, v = top face of a cell. Speeds in cells per step, T in °C. Ventilation adds and removes air (sources). */
+class Plan {
+  S: number; N: number
+  u: Float32Array; v: Float32Array; T: Float32Array; p: Float32Array
+  private u2: Float32Array; private v2: Float32Array; private T2: Float32Array; private div: Float32Array
+  private L: Int32Array; private cold: Uint8Array; private src: Float32Array
+  private fu: Uint8Array; private fv: Uint8Array; private inv: Float32Array
+  private active: Int32Array[] = []
+  private airList: Int32Array; private edgeSolid: Int32Array
+  private jets: { cells: number[]; vx: number; vy: number }[]; private heat: { cells: number[]; T: number; rate: number }[]; private supply: number[]
+  private Tw: Float32Array; private sp: Float32Array; private outCells: Int32Array; private roomCells: Int32Array[] = []
+  private au: Float32Array; private av: Float32Array; private aT: Float32Array; private nAvg = 0
+  private saved: Float32Array[] = []
+  private f = 1
+  private swirl: number
+  frame = 0
+
+  constructor(private a: PlanSpec) {
+    const { nx, ny, R, dA, dB } = a
+    const S = (this.S = nx + 2), N = (this.N = S * (ny + 2))
+    const f = () => new Float32Array(N)
+    this.u = f(); this.v = f(); this.T = f().fill(a.Tout); this.p = f(); this.Tw = f().fill(a.Tout); this.sp = f(); this.u2 = f(); this.v2 = f(); this.T2 = f(); this.div = f()
+    this.inv = f(); this.au = f(); this.av = f(); this.aT = f(); this.src = f()
+    this.L = new Int32Array(N).fill(-1); this.cold = new Uint8Array(N).fill(1)
+    this.fu = new Uint8Array(N); this.fv = new Uint8Array(N)
+    this.swirl = a.swirl
+    const pad = (k: number) => ((k / nx) | 0) * S + S + (k % nx) + 1
+    for (let k = 0; k < nx * ny; k++) { const q = pad(k); this.L[q] = a.label[k]; this.cold[q] = a.cold[k]; this.src[q] = a.src[k]; this.T[q] = a.Tinit[k]; this.Tw[q] = a.Tw[k]; this.sp[q] = a.sponge[k] }
+    const L = this.L
+    const compat = (c: number, q: number) => c === q || (c >= R && (dA[c - R] === q || dB[c - R] === q)) || (q >= R && (dA[q - R] === c || dB[q - R] === c))
+    for (let j = 1; j <= ny + 1; j++) for (let i = 1; i <= nx + 1; i++) {
+      const k = j * S + i
+      if (j <= ny) this.fu[k] = L[k] >= 0 && L[k - 1] >= 0 && compat(L[k], L[k - 1]) ? 1 : 0
+      if (i <= nx) this.fv[k] = L[k] >= 0 && L[k - S] >= 0 && compat(L[k], L[k - S]) ? 1 : 0
+    }
+    const red: number[] = [], black: number[] = [], airs: number[] = [], edge: number[] = []
+    for (let j = 1; j <= ny; j++) for (let i = 1; i <= nx; i++) {
+      const k = j * S + i
+      if (L[k] < 0) { if (L[k - 1] >= 0 || L[k + 1] >= 0 || L[k - S] >= 0 || L[k + S] >= 0) edge.push(k); continue }
+      airs.push(k)
+      const n = this.fu[k] + this.fu[k + 1] + this.fv[k] + this.fv[k + S]
+      this.inv[k] = n ? 1 / n : 0
+      if (n) ((i + j) & 1 ? red : black).push(k)
+      this.T[k] += 0.02 * Math.sin(i * 12.9898 + j * 78.233 + a.seed)
+    }
+    this.active = [Int32Array.from(red), Int32Array.from(black)]
+    const byRoom: number[][] = Array.from({ length: R }, () => [])
+    for (const k of airs) if (L[k] < R) byRoom[L[k]].push(k)
+    this.roomCells = byRoom.map((c) => Int32Array.from(c))
+    this.outCells = Int32Array.from(airs.filter((k) => L[k] === a.OUT))
+    this.airList = Int32Array.from(airs); this.edgeSolid = Int32Array.from(edge)
+    this.jets = a.jets.map((j) => ({ ...j, cells: j.cells.map(pad) }))
+    this.heat = a.heat.map((h) => ({ ...h, cells: h.cells.map(pad) }))
+    this.supply = a.supply.map(pad)
+    // every connected part of the plan must take in as much air as it gives out
+    const comp = new Int32Array(N).fill(-1)
+    let nc = 0
+    for (const k0 of airs) {
+      if (comp[k0] >= 0) continue
+      const st = [k0], mem: number[] = []
+      comp[k0] = nc
+      let pos = 0, neg = 0
+      while (st.length) {
+        const k = st.pop()!
+        mem.push(k)
+        if (this.src[k] > 0) pos += this.src[k]; else neg -= this.src[k]
+        const nb = [[this.fu[k], k - 1], [this.fu[k + 1], k + 1], [this.fv[k], k - S], [this.fv[k + S], k + S]]
+        for (const [o, q] of nb) if (o && comp[q] < 0) { comp[q] = nc; st.push(q) }
+      }
+      for (const k of mem) {
+        if (pos > 0 && neg > 0) { if (this.src[k] < 0) this.src[k] *= pos / neg }
+        else this.src[k] = 0
+      }
+      nc++
+    }
+  }
+
+  step() {
+    const { a, S, L, cold, fu, fv } = this
+    const { nx, ny } = a
+    const f = this.f
+    let { u, v, T } = this
+    // solid cells next to air: cold outside walls hold their surface temperature, the rest copy their neighbours
+    for (let q = 0; q < this.edgeSolid.length; q++) {
+      const k = this.edgeSolid[q]
+      if (cold[k]) { T[k] = this.Tw[k]; continue }
+      let s = 0, n = 0
+      if (L[k - 1] >= 0) { s += T[k - 1]; n++ } if (L[k + 1] >= 0) { s += T[k + 1]; n++ }
+      if (L[k - S] >= 0) { s += T[k - S]; n++ } if (L[k + S] >= 0) { s += T[k + S]; n++ }
+      T[k] = s / n
+    }
+    // carry velocity and heat along the flow
+    const { u2, v2, T2 } = this
+    const iMax = nx + 1, jMax = ny + 1
+    const smp = (A: Float32Array, x: number, y: number) => {
+      if (x < 0) x = 0; else if (x > iMax - 0.001) x = iMax - 0.001
+      if (y < 0) y = 0; else if (y > jMax - 0.001) y = jMax - 0.001
+      const i = x | 0, j = y | 0, fx = x - i, fy = y - j, k = j * S + i
+      return (A[k] * (1 - fx) + A[k + 1] * fx) * (1 - fy) + (A[k + S] * (1 - fx) + A[k + S + 1] * fx) * fy
+    }
+    for (let j = 1; j <= ny + 1; j++) for (let i = 1; i <= nx + 1; i++) {
+      const k = j * S + i
+      if (j <= ny && fu[k]) {
+        const vy = (v[k - 1] + v[k] + v[k - 1 + S] + v[k + S]) / 4
+        const mx = i - 0.5 * u[k], my = j - 0.5 * vy
+        u2[k] = smp(u, i - smp(u, mx, my), j - smp(v, mx - 0.5, my + 0.5))
+      } else u2[k] = 0
+      if (i <= nx && fv[k]) {
+        const vx = (u[k - S] + u[k] + u[k - S + 1] + u[k + 1]) / 4
+        const mx = i - 0.5 * vx, my = j - 0.5 * v[k]
+        v2[k] = smp(v, i - smp(u, mx + 0.5, my - 0.5), j - smp(v, mx, my))
+      } else v2[k] = 0
+    }
+    const air = 0.04 * f, skin = 0.1 * f
+    T2.set(T)
+    const AL = this.airList
+    for (let q = 0; q < AL.length; q++) {
+      const k = AL[q]
+      const i = k % S, j = (k / S) | 0
+      const vx = (u[k] + u[k + 1]) / 2, vy = (v[k] + v[k + S]) / 2
+      const mx = i - 0.5 * vx, my = j - 0.5 * vy
+      let t = smp(T, i - smp(u, mx + 0.5, my), j - smp(v, mx, my + 0.5))
+      const c = T[k], sk = L[k] === a.OUT ? 0 : skin
+      t += fu[k] ? air * (T[k - 1] - c) : cold[k - 1] ? sk * (T[k - 1] - c) : 0
+      t += fu[k + 1] ? air * (T[k + 1] - c) : cold[k + 1] ? sk * (T[k + 1] - c) : 0
+      t += fv[k] ? air * (T[k - S] - c) : cold[k - S] ? sk * (T[k - S] - c) : 0
+      t += fv[k + S] ? air * (T[k + S] - c) : cold[k + S] ? sk * (T[k + S] - c) : 0
+      T2[k] = t
+    }
+    this.u = u2; this.u2 = u; this.v = v2; this.v2 = v; this.T = T2; this.T2 = T
+    ;({ u, v, T } = this)
+    // heat: radiators, towel rails, cooking; fresh air at the supply vents
+    for (const h of this.heat) { const r = Math.min(1, h.rate * f); for (const k of h.cells) T[k] += r * (h.T - T[k]) }
+    { const r = Math.min(1, 0.5 * f); for (let q = 0; q < this.supply.length; q++) { const k = this.supply[q]; T[k] += r * (a.supT[q] - T[k]) } }
+    // each room is held to its mean from the heat balance; the pattern inside it is the simulation's
+    { const r = 0.05 * f
+      this.roomCells.forEach((cells, ri) => {
+        const tg = a.target[ri]
+        if (!(tg === tg) || !cells.length) return
+        let m = 0
+        for (let q = 0; q < cells.length; q++) m += T[cells[q]]
+        const d = r * (tg - m / cells.length)
+        for (let q = 0; q < cells.length; q++) T[cells[q]] += d
+      }) }
+    // outside, spilled air mixes away: towards the outdoor temperature and to stillness, more with distance
+    for (let q = 0; q < this.outCells.length; q++) {
+      const k = this.outCells[q], s2 = Math.min(1, this.sp[k] * f)
+      T[k] += s2 * (a.Tout - T[k])
+      const dmp = Math.min(0.5, s2 * 1.5), wu = a.wind[0], wv = a.wind[1]
+      u[k] += (wu - u[k]) * dmp; u[k + 1] += (wu - u[k + 1]) * dmp; v[k] += (wv - v[k]) * dmp; v[k + S] += (wv - v[k + S]) * dmp
+    }
+    // vorticity confinement keeps small eddies alive
+    if (this.swirl > 0) {
+      const w = this.T2
+      for (let q = 0; q < AL.length; q++) { const k = AL[q]; w[k] = fu[k] && fu[k + 1] && fv[k] && fv[k + S] ? 0.5 * (v[k + 1] - v[k - 1] + v[k + 1 + S] - v[k - 1 + S]) * 0.5 - 0.5 * (u[k + S] - u[k - S] + u[k + 1 + S] - u[k + 1 - S]) * 0.5 : 0 }
+      for (let q = 0; q < AL.length; q++) {
+        const k = AL[q]
+        if (!(fu[k] && fu[k + 1] && fv[k] && fv[k + S])) continue
+        const gx = Math.abs(w[k + 1]) - Math.abs(w[k - 1]), gy = Math.abs(w[k + S]) - Math.abs(w[k - S]), l = Math.sqrt(gx * gx + gy * gy) + 1e-5
+        u[k] += (this.swirl * w[k] * gy) / l; v[k] -= (this.swirl * w[k] * gx) / l
+      }
+    }
+    // supply jets blow into the room
+    for (const jt of this.jets) for (const k of jt.cells) {
+      if (fu[k]) u[k] = jt.vx; if (fu[k + 1]) u[k + 1] = jt.vx
+      if (fv[k]) v[k] = jt.vy; if (fv[k + S]) v[k + S] = jt.vy
+    }
+    this.project(20)
+  }
+
+  /** Make the flow divergence-free except at the vents, where air is added or taken away. */
+  private project(iters: number) {
+    const { S, u, v, p, fu, fv, inv, div, src } = this
+    const om = 1.85
+    for (const set of this.active) for (let q = 0; q < set.length; q++) { const k = set[q]; div[k] = u[k + 1] - u[k] + v[k + S] - v[k] - src[k] }
+    for (let it = 0; it < iters; it++) for (const set of this.active) for (let q = 0; q < set.length; q++) {
+      const k = set[q]
+      const pn = (fu[k] * p[k - 1] + fu[k + 1] * p[k + 1] + fv[k] * p[k - S] + fv[k + S] * p[k + S] - div[k]) * inv[k]
+      p[k] += om * (pn - p[k])
+    }
+    for (let j = 1; j <= this.a.ny + 1; j++) for (let i = 1; i <= this.a.nx + 1; i++) {
+      const k = j * S + i
+      if (fu[k]) u[k] -= p[k] - p[k - 1]
+      if (fv[k]) v[k] -= p[k] - p[k - S]
+    }
+  }
+
+  slowDown(f: number) {
+    for (const A of [this.u, this.v, this.u2, this.v2]) for (let k = 0; k < this.N; k++) A[k] *= f
+    for (let k = 0; k < this.N; k++) this.src[k] *= f
+    this.jets = this.jets.map((j) => ({ ...j, vx: j.vx * f, vy: j.vy * f }))
+    this.a.wind = [this.a.wind[0] * f, this.a.wind[1] * f]
+    this.swirl *= f
+    this.f = f
+  }
+  accumulate() { this.nAvg++; const { u, v, T, au, av, aT } = this; for (let k = 0; k < this.N; k++) { au[k] += u[k]; av[k] += v[k]; aT[k] += T[k] } }
+  useAverage() { if (!this.nAvg) return; const n = this.nAvg; for (let k = 0; k < this.N; k++) { this.u[k] = this.au[k] / n; this.v[k] = this.av[k] / n; this.T[k] = this.aT[k] / n } }
+  keep() { this.saved = [this.u, this.v, this.T, this.p].map((x) => x.slice()); this.frame = 0 }
+  restore() { const [u, v, T, p] = this.saved; this.u.set(u); this.v.set(v); this.T.set(T); this.p.set(p); this.frame = 0 }
+  /** Temperature and cell-centred velocity, unpadded (nx × ny). */
+  fields(): [Float32Array, Float32Array, Float32Array] {
+    const { nx, ny } = this.a, S = this.S
+    const T = new Float32Array(nx * ny), U = new Float32Array(nx * ny), V = new Float32Array(nx * ny)
+    for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+      const k = (j + 1) * S + i + 1, o = j * nx + i
+      T[o] = this.T[k]; U[o] = (this.u[k] + this.u[k + 1]) / 2; V[o] = (this.v[k] + this.v[k + S]) / 2
+    }
+    return [T, U, V]
+  }
+}
+
+/** Sun on a vertical window facing az (radians from north, clockwise), W/m², mid-July at 52° N, clock time (BST). */
+function solarOn(az: number, h: number): number {
+  const lat = (52 * Math.PI) / 180, dec = (20.6 * Math.PI) / 180, H = ((h - 13) * 15 * Math.PI) / 180
+  const sinAlt = Math.sin(lat) * Math.sin(dec) + Math.cos(lat) * Math.cos(dec) * Math.cos(H)
+  if (sinAlt <= 0.01) return 0
+  const alt = Math.asin(sinAlt)
+  let azS = Math.acos(clamp((Math.sin(dec) - sinAlt * Math.sin(lat)) / (Math.cos(alt) * Math.cos(lat)), -1, 1))
+  if (Math.sin(H) > 0) azS = 2 * Math.PI - azS
+  const direct = 850 * Math.exp(-0.15 / sinAlt)
+  return Math.max(0, direct * Math.cos(alt) * Math.cos(azS - az)) + 60 * sinAlt + 30
+}
+
+type Rect = { x0: number; y0: number; x1: number; y1: number }
+const grow = (q: Poly, o: number): Poly => { const b = box([q]); return [[b.x - o, b.y - o], [b.x + b.w + o, b.y - o], [b.x + b.w + o, b.y + b.h + o], [b.x - o, b.y + b.h + o], [b.x - o, b.y - o]] }
+/** Walls and insulation as exact orthogonal geometry. Wall = inside some room's outer outline, outside every room
+ *  interior and every hole (doorway, window, front door): its boundary is every wall face, reveals included.
+ *  Insulation = within `ins` of a retrofitted room's outer outline, outside the walls and holes: its outer boundary and
+ *  centre line (for the zig-zag). All rectangles are axis-aligned; lines come back as chained polylines. */
+function orthoWalls(blocks: Rect[], interiors: Rect[], cuts: Rect[], retro: Rect[], ins: number): { walls: Poly[]; outer: Poly[]; centre: Poly[] } {
+  const xa: number[] = [], ya: number[] = []
+  for (const r of [...blocks, ...interiors, ...cuts]) { xa.push(r.x0, r.x1); ya.push(r.y0, r.y1) }
+  if (ins > 0) for (const r of retro) for (const o of [ins / 2, ins]) { xa.push(r.x0 - o, r.x1 + o); ya.push(r.y0 - o, r.y1 + o) }
+  const uniq = (a: number[]) => { a.sort((p, q) => p - q); const o: number[] = []; for (const v of a) if (!o.length || v - o[o.length - 1] > 1e-6) o.push(v); return o }
+  const xs = uniq(xa), ys = uniq(ya), NX = xs.length - 1, NY = ys.length - 1
+  const find = (A: number[], v: number) => { let lo = 0, hi = A.length - 1; while (lo < hi) { const m = (lo + hi) >> 1; if (A[m] < v - 1e-6) lo = m + 1; else hi = m } return lo }
+  const G = new Uint8Array(NX * NY) // bits: 1 block, 2 interior, 4 cut, 8 within ins, 16 within ins/2
+  const fill = (bit: number, r: Rect, o = 0) => { const i0 = find(xs, r.x0 - o), i1 = find(xs, r.x1 + o), j0 = find(ys, r.y0 - o), j1 = find(ys, r.y1 + o); for (let j = j0; j < j1; j++) { const row = j * NX; for (let i = i0; i < i1; i++) G[row + i] |= bit } }
+  for (const r of blocks) fill(1, r)
+  for (const r of interiors) fill(2, r)
+  for (const r of cuts) fill(4, r)
+  if (ins > 0) for (const r of retro) { fill(8, r, ins); fill(16, r, ins / 2) }
+  const g = (i: number, j: number) => (i < 0 || j < 0 || i >= NX || j >= NY ? 0 : G[j * NX + i])
+  const isW = (v: number) => (v & 7) === 1, isI = (v: number) => (v & 13) === 8, isC = (v: number) => isI(v) && (v & 16) > 0
+  const wS: [Pt, Pt][] = [], oS: [Pt, Pt][] = [], cS: [Pt, Pt][] = []
+  const test = (a: number, b: number, p: Pt, q: Pt) => {
+    if (isW(a) !== isW(b)) wS.push([p, q])
+    if (isI(a) !== isI(b) && !(a & 1) && !(b & 1)) oS.push([p, q])
+    if (isI(a) && isI(b) && isC(a) !== isC(b)) cS.push([p, q])
+  }
+  for (let j = 0; j < NY; j++) for (let i = 0; i <= NX; i++) test(g(i - 1, j), g(i, j), [xs[i], ys[j]], [xs[i], ys[j + 1]])
+  for (let i = 0; i < NX; i++) for (let j = 0; j <= NY; j++) test(g(i, j - 1), g(i, j), [xs[i], ys[j]], [xs[i + 1], ys[j]])
+  return { walls: chainSegs(wS), outer: chainSegs(oS), centre: chainSegs(cS) }
+}
+/** Join segments that share ends into polylines, dropping points on straight runs. */
+function chainSegs(S: [Pt, Pt][]): Poly[] {
+  const key = (p: Pt) => `${Math.round(p[0] * 1e4)},${Math.round(p[1] * 1e4)}`
+  const at = new Map<string, number[]>()
+  S.forEach(([a, b], k) => { for (const p of [a, b]) { const kk = key(p); const l = at.get(kk); if (l) l.push(k); else at.set(kk, [k]) } })
+  const used = new Uint8Array(S.length), out: Poly[] = []
+  const walk = (k0: number, from: Pt) => {
+    const line: Pt[] = [from]
+    let k = k0, cur = from
+    while (k >= 0 && !used[k]) {
+      used[k] = 1
+      const [a, b] = S[k], nxt = key(a) === key(cur) ? b : a
+      line.push(nxt); cur = nxt
+      k = (at.get(key(cur)) ?? []).find((m) => !used[m]) ?? -1
+    }
+    const simp: Pt[] = [line[0]]
+    for (let i = 1; i < line.length - 1; i++) { const p = simp[simp.length - 1], q = line[i], r = line[i + 1]; if (Math.abs((q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])) > 1e-9) simp.push(q) }
+    simp.push(line[line.length - 1])
+    out.push(simp)
+  }
+  for (const [kk, l] of at) if (l.length === 1 && !used[l[0]]) { const [a, b] = S[l[0]]; walk(l[0], key(a) === kk ? a : b) }
+  S.forEach((sg, k) => { if (!used[k]) walk(k, sg[0]) })
+  return out
+}
+
+// ==================================================================== plan geometry
+const clamp = (v: number, a: number, b: number) => (v < a ? a : v > b ? b : v)
+function dist(a: Pt, b: Pt): number { return Math.hypot(a[0] - b[0], a[1] - b[1]) }
+function lerp(a: Pt, b: Pt, t: number): Pt { return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t] }
+function bilin(c: Poly, u: number, v: number): Pt {
+  return [c[0][0] * (1 - u) * (1 - v) + c[1][0] * u * (1 - v) + c[2][0] * u * v + c[3][0] * (1 - u) * v,
+    c[0][1] * (1 - u) * (1 - v) + c[1][1] * u * (1 - v) + c[2][1] * u * v + c[3][1] * (1 - u) * v]
+}
+function quadArea(q: Poly): number { let a = 0; for (let i = 0; i < 4; i++) { const p = q[i], r = q[(i + 1) % 4]; a += p[0] * r[1] - r[0] * p[1] } return Math.abs(a) / 2 }
+function centroid(p: Poly): Pt {
+  const n = p.length > 1 && dist(p[0], p[p.length - 1]) < 1e-9 ? p.length - 1 : p.length
+  let x = 0, y = 0
+  for (let i = 0; i < n; i++) { x += p[i][0]; y += p[i][1] }
+  return [x / n, y / n]
+}
+function segDist(P: Pt, Q: Pt, x: number, y: number): number {
+  const dx = Q[0] - P[0], dy = Q[1] - P[1], l = dx * dx + dy * dy
+  const t = l ? clamp(((x - P[0]) * dx + (y - P[1]) * dy) / l, 0, 1) : 0
+  return Math.hypot(x - P[0] - t * dx, y - P[1] - t * dy)
+}
+function circle(cx: number, cy: number, r: number, n = 24): Poly { return Array.from({ length: n + 1 }, (_, i) => [cx + r * Math.cos((i * 2 * Math.PI) / n), cy + r * Math.sin((i * 2 * Math.PI) / n)] as Pt) }
+
+/** Move each edge of a convex quad inwards by its own distance; null if it turns inside out. */
+function insetQuad(q: Poly, d: number[]): Poly | null {
+  const c = centroid(q.slice(0, 4))
+  const L = [0, 1, 2, 3].map((e) => {
+    const P = q[e], Q = q[(e + 1) % 4], l = dist(P, Q) || 1, dx = (Q[0] - P[0]) / l, dy = (Q[1] - P[1]) / l
+    let nx = -dy, ny = dx
+    if ((c[0] - P[0]) * nx + (c[1] - P[1]) * ny < 0) { nx = -nx; ny = -ny }
+    return { px: P[0] + nx * d[e], py: P[1] + ny * d[e], dx, dy }
+  })
+  const out: Poly = []
+  for (let e = 0; e < 4; e++) {
+    const A = L[(e + 3) % 4], Bl = L[e], den = A.dx * Bl.dy - A.dy * Bl.dx
+    if (Math.abs(den) < 1e-9) return null
+    const t = ((Bl.px - A.px) * Bl.dy - (Bl.py - A.py) * Bl.dx) / den
+    out.push([A.px + A.dx * t, A.py + A.dy * t])
+  }
+  const sgn = (p: Poly, i: number) => { const a = p[i], b = p[(i + 1) % 4], c2 = p[(i + 2) % 4]; return Math.sign((b[0] - a[0]) * (c2[1] - b[1]) - (b[1] - a[1]) * (c2[0] - b[0])) }
+  const s0 = sgn(q, 0)
+  for (let i = 0; i < 4; i++) if (sgn(out, i) !== s0 || !inPoly(q, out[i][0], out[i][1])) return null
+  return out
+}
+
+function spanAt(p: Poly, y: number): Pt | null {
+  let a = Infinity, b = -Infinity
+  for (let i = 0; i < p.length; i++) {
+    const P = p[i], Q = p[(i + 1) % p.length]
+    if (P[1] > y !== Q[1] > y) { const x = P[0] + ((Q[0] - P[0]) * (y - P[1])) / (Q[1] - P[1]); if (x < a) a = x; if (x > b) b = x }
+  }
+  return b > a ? [a, b] : null
+}
+function subtract(a: number, b: number, cuts: Pt[]): Pt[] {
+  const out: Pt[] = []
+  let x = a
+  for (const [c0, c1] of cuts) {
+    if (c1 <= x) continue
+    if (c0 >= b) break
+    if (c0 > x) out.push([x, Math.min(c0, b)])
+    x = Math.max(x, c1)
+    if (x >= b) break
+  }
+  if (x < b) out.push([x, b])
+  return out
+}
+function box(ps: Poly[]) {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity
+  for (const p of ps) for (const [x, y] of p) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y }
+  return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+function inPoly(p: Poly, x: number, y: number): boolean {
+  let c = false
+  for (let i = 0, j = p.length - 1; i < p.length; j = i++) if (p[i][1] > y !== p[j][1] > y && x < ((p[j][0] - p[i][0]) * (y - p[i][1])) / (p[j][1] - p[i][1]) + p[i][0]) c = !c
+  return c
+}
+
+// ==================================================================== dwellings and furniture
+/** Functions for a dwelling of m rooms, kitchen to bathroom. Three rooms: living room with a kitchenette. */
+function mix(m: number, rnd: () => number): number[] {
+  if (m <= 1) return [LIV]
+  if (m === 2) return [LIV, BAT]
+  if (m === 3) return [LIV, BED, BAT]
+  const out = [KIT, LIV, BED, BAT]
+  for (let n = 1; n <= m - 4; n++) out.push(n % 4 === 3 ? BAT : n === 1 && rnd() < 0.65 ? CHI : rnd() < 0.5 ? CHI : BED)
+  return out
+}
+
+const rect = (x: number, y: number, w: number, h: number): Poly => [[x, y], [x + w, y], [x + w, y + h], [x, y + h], [x, y]]
+function rrect(x: number, y: number, w: number, h: number, r: number): Poly {
+  r = Math.max(0, Math.min(r, w / 2, h / 2))
+  const out: Poly = []
+  const cs: [number, number, number][] = [[x + w - r, y + r, -Math.PI / 2], [x + w - r, y + h - r, 0], [x + r, y + h - r, Math.PI / 2], [x + r, y + r, Math.PI]]
+  for (const [cx, cy, a0] of cs) for (let i = 0; i <= 4; i++) { const a = a0 + (i * Math.PI) / 8; out.push([cx + r * Math.cos(a), cy + r * Math.sin(a)]) }
+  out.push(out[0])
+  return out
+}
+const ell = (cx: number, cy: number, rx: number, ry: number, n = 28): Poly => Array.from({ length: n + 1 }, (_, i) => [cx + rx * Math.cos((i * 2 * Math.PI) / n), cy + ry * Math.sin((i * 2 * Math.PI) / n)] as Pt)
+const item = (fp: Poly, lines: Poly[] = [fp], solid = true): Item => ({ fp, lines, solid })
+
+// furniture pieces against a wall: a along the wall, b out from it (metres)
+function bed(a0: number, w: number, l: number, dbl: boolean): Item {
+  const fp = rect(a0, 0, w, l), L = [fp]
+  if (dbl) L.push(rrect(a0 + 0.08, 0.07, w / 2 - 0.12, 0.3, 0.07), rrect(a0 + w / 2 + 0.04, 0.07, w / 2 - 0.12, 0.3, 0.07))
+  else L.push(rrect(a0 + 0.1, 0.07, w - 0.2, 0.3, 0.07))
+  const fy = Math.min(0.62, l * 0.33)
+  L.push([[a0, fy], [a0 + w, fy]])
+  const t = Math.min(0.42, w * 0.4, l - fy - 0.05)
+  if (t > 0.1) L.push([[a0 + w - t, fy], [a0 + w, fy + t]])
+  return item(fp, L)
+}
+function bedside(a0: number): Item { const fp = rect(a0, 0, 0.45, 0.4); return item(fp, [fp, circle(a0 + 0.225, 0.2, 0.1, 16)]) }
+function wardrobe(a0: number, len: number): Item {
+  const fp = rect(a0, 0, len, 0.6), L = [fp, [[a0 + 0.05, 0.3], [a0 + len - 0.05, 0.3]] as Poly]
+  for (let x = a0 + 0.15; x < a0 + len - 0.1; x += 0.16) L.push([[x - 0.05, 0.12], [x + 0.05, 0.48]])
+  return item(fp, L)
+}
+function sofa(a0: number, w: number, d: number): Item {
+  const fp = rect(a0, 0, w, d), arm = Math.min(0.2, w * 0.15), L = [fp, rect(a0, 0, w, 0.2), rect(a0, 0.2, arm, d - 0.2), rect(a0 + w - arm, 0.2, arm, d - 0.2)]
+  const n = w > 1.8 ? 3 : w > 1.1 ? 2 : 1
+  for (let i = 1; i < n; i++) { const x = a0 + arm + ((w - 2 * arm) * i) / n; L.push([[x, 0.2], [x, d]]) }
+  return item(fp, L)
+}
+function counter(a0: number, len: number): Item { const fp = rect(a0, 0, len, 0.6); return item(fp, [fp]) }
+function hob(ac: number): Poly[] { return [rect(ac - 0.29, 0.05, 0.58, 0.5), circle(ac - 0.14, 0.18, 0.08, 16), circle(ac + 0.14, 0.18, 0.08, 16), circle(ac - 0.14, 0.4, 0.1, 16), circle(ac + 0.14, 0.4, 0.1, 16)] }
+function sinkL(ac: number): Poly[] { return [rrect(ac - 0.26, 0.08, 0.52, 0.42, 0.06), rrect(ac - 0.2, 0.13, 0.4, 0.31, 0.06), circle(ac, 0.29, 0.03, 10), [[ac, 0.02], [ac, 0.12]]] }
+function fridgeL(a0: number): Poly[] { return [rect(a0 + 0.02, 0.02, 0.56, 0.56), [[a0 + 0.02, 0.02], [a0 + 0.58, 0.58]]] }
+function desk(a0: number, w: number): Item[] {
+  const fp = rect(a0, 0, w, 0.6), ac = a0 + w / 2, ch = rect(ac - 0.22, 0.68, 0.44, 0.42)
+  return [item(fp), item(ch, [ch, [[ac - 0.22, 1.04], [ac + 0.22, 1.04]]])]
+}
+function bath(a0: number, len: number): Item {
+  const fp = rect(a0, 0, len, 0.72)
+  return item(fp, [fp, rrect(a0 + 0.08, 0.08, len - 0.16, 0.56, 0.24), circle(a0 + 0.24, 0.36, 0.03, 10)])
+}
+function shower(a0: number, sz: number): Item {
+  const fp = rect(a0, 0, sz, sz)
+  return item(fp, [fp, [[a0, 0], [a0 + sz, sz]], [[a0 + sz, 0], [a0, sz]], circle(a0 + sz / 2, sz / 2, 0.04, 10)])
+}
+function wc(ac: number): Item {
+  const fp = rect(ac - 0.2, 0, 0.4, 0.7)
+  return item(fp, [rect(ac - 0.2, 0, 0.4, 0.18), ell(ac, 0.44, 0.18, 0.25)])
+}
+function basin(ac: number): Item { const fp = rect(ac - 0.28, 0, 0.56, 0.44); return item(fp, [fp, ell(ac, 0.24, 0.2, 0.14), [[ac, 0.02], [ac, 0.1]]]) }
+function table(cx: number, cy: number, tw: number, td: number, perSide: number): Item[] {
+  const t = rrect(cx - tw / 2, cy - td / 2, tw, td, 0.05), out = [item(t)]
+  for (let i = 0; i < perSide; i++) {
+    const x = cx - tw / 2 + ((i + 0.5) * tw) / perSide
+    const top = rect(x - 0.21, cy - td / 2 - 0.46, 0.42, 0.4), bot = rect(x - 0.21, cy + td / 2 + 0.06, 0.42, 0.4)
+    out.push(item(top, [top, [[x - 0.21, cy - td / 2 - 0.42], [x + 0.21, cy - td / 2 - 0.42]]]), item(bot, [bot, [[x - 0.21, cy + td / 2 + 0.42], [x + 0.21, cy + td / 2 + 0.42]]]))
+  }
+  return out
+}
+
+/** Indicative furniture for a room of W × D metres; y = 0 is the wall the main piece stands against. */
+function layout(fn: number, kitchenette: boolean, W: number, D: number, zones: { x: number; y: number; w: number; h: number }[] = []): { items: Item[]; ex: Pt | null; spots: Spot[] } {
+  const items: Item[] = [], spots: Spot[] = []
+  let ex: Pt | null = null
+  const at = (li: number, a: number, b: number): Pt => (li === 0 ? [a, b] : li === 1 ? [W - b, a] : li === 2 ? [W - a, D - b] : [b, D - a])
+  const spot = (kind: Spot['kind'], li: number, a: number, b: number, a2: number, b2: number) => spots.push({ kind, p: at(li, a, b), q: at(li, a2, b2) })
+  const onW = (li: number, it: Item): Item => ({ fp: it.fp.map((p) => at(li, p[0], p[1])), lines: it.lines.map((l) => l.map((p) => at(li, p[0], p[1]))), solid: it.solid })
+  /** the longest stretch of wall li, between a0 and a1, that a run of units 0.65 m deep can take without blocking a doorway */
+  const clearRun = (li: number, a0: number, a1: number): [number, number] => {
+    let best: [number, number] = [a0, a0], s0 = -1
+    const blocked = (a: number) => [0.05, 0.35, 0.65].some((b) => { const [x, y] = at(li, a, b); return zones.some((z) => x > z.x && x < z.x + z.w && y > z.y && y < z.y + z.h) })
+    for (let a = a0; a <= a1 + 1e-9; a += 0.05) {
+      const free = !blocked(a)
+      if (free && s0 < 0) s0 = a
+      if ((!free || a + 0.05 > a1 + 1e-9) && s0 >= 0) { const e = free ? a1 : a - 0.05; if (e - s0 > best[1] - best[0]) best = [s0, e]; s0 = -1 }
+    }
+    return best
+  }
+  const kitchenRun = (li: number, len: number, a0: number, withFridge: boolean) => {
+    const c = counter(a0, len)
+    let hobA = a0 + len - 0.45
+    if (withFridge && len >= 2.4) c.lines.push(...fridgeL(a0))
+    c.lines.push(...sinkL(withFridge && len >= 2.4 ? a0 + 1.15 : a0 + Math.min(0.5, len * 0.3)))
+    if (len < 1.3) hobA = a0 + len / 2
+    else c.lines.push(...hob(hobA))
+    items.push(onW(li, c))
+    ex = at(li, hobA, 0.95)
+    spot('stand', li, hobA, 0.85, hobA, 0.5)
+  }
+  if (W < 1.1 || D < 1.1) return { items, ex, spots }
+  if (fn === KIT) {
+    const [ra, rb] = clearRun(0, 0, W - 0.05), len = Math.min(rb - ra, 3.6)
+    if (len >= 1.0) kitchenRun(0, len, ra, true)
+    let x0 = 0
+    if (D >= 2.7 && W >= 2.3 && len >= 1.8) {
+      const len2 = Math.min(D - 0.6 - 1.1, 1.8)
+      const [qa, qb] = clearRun(3, Math.max(0, D - 0.6 - len2), D - 0.6)
+      if (len2 >= 0.6 && qb - qa >= 0.6 && ra < 0.65) { items.push(onW(3, counter(qa, qb - qa))); x0 = 0.6 }
+    }
+    const fx0 = x0 + 0.85, fx1 = W - 0.3, fy0 = 0.6 + 0.95, fy1 = D - 0.3
+    const seats = (cx: number, cy: number, tw: number, td: number, per: number) => {
+      items.push(...table(cx, cy, tw, td, per))
+      for (let i = 0; i < per; i++) { const x = cx - tw / 2 + ((i + 0.5) * tw) / per; spot('dine', 0, x, cy - td / 2 - 0.3, x, cy); spot('dine', 0, x, cy + td / 2 + 0.3, x, cy) }
+    }
+    if (fx1 - fx0 >= 1.2 && fy1 - fy0 >= 1.7) seats((fx0 + fx1) / 2, (fy0 + fy1) / 2, 1.2, 0.8, 2)
+    else if (fx1 - fx0 >= 0.8 && fy1 - fy0 >= 1.5) seats((fx0 + fx1) / 2, (fy0 + fy1) / 2, 0.7, 0.7, 1)
+  } else if (fn === LIV) {
+    const sw = Math.min(2.2, W - 0.5)
+    if (sw >= 1.1) { items.push(sofa((W - sw) / 2, sw, 0.9)); const n = sw > 1.8 ? 3 : 2; for (let i = 0; i < n; i++) { const x = (W - sw) / 2 + 0.2 + ((i + 0.5) * (sw - 0.4)) / n; spot('sit', 0, x, 0.32, x, 0.8) } }
+    if (D >= 2.6 && sw >= 1.1) { const cw = Math.min(1.1, sw * 0.55); items.push(item(rrect(W / 2 - cw / 2, 1.3, cw, 0.55, 0.06))) }
+    if (W >= 3.7 && D >= 2.8) { items.push(onW(1, sofa(1.05, 0.85, 0.85))); spot('sit', 1, 1.475, 0.32, 1.475, 0.8) }
+    if (kitchenette) { const [ka, kb] = clearRun(2, 0.05, W - 0.25); if (kb - ka >= 1.0) kitchenRun(2, Math.min(2.4, kb - ka), ka, false) }
+    else if (D >= 3.0) { const tw = Math.min(1.8, W - 0.8), tv = rect((W - tw) / 2, 0, tw, 0.4); items.push(onW(2, item(tv, [tv, [[(W - tw) / 2 + tw * 0.2, 0.06], [(W + tw) / 2 - tw * 0.2, 0.06]]]))) }
+  } else if (fn === BED) {
+    const ward = W >= 3.0 && D >= 2.6, avail = W - (ward ? 0.65 : 0)
+    const bw = avail >= 2.6 ? 1.6 : avail >= 2.1 ? 1.4 : Math.min(0.9, avail - 0.1), bl = Math.min(2.0, D - 0.6)
+    const bx = (avail - bw) / 2
+    if (bw > 0.6 && bl > 1.2) { items.push(bed(bx, bw, bl, bw >= 1.3)); for (const f of bw >= 1.3 ? [0.28, 0.72] : [0.5]) spot('lie', 0, bx + bw * f, 0.2, bx + bw * f, Math.min(bl - 0.1, 1.9)) }
+    if (bx >= 0.5 && bl > 1.2) items.push(bedside(bx - 0.5), bedside(bx + bw + 0.05))
+    if (ward) { const wl = Math.min(2.4, D - 0.4); items.push(onW(1, wardrobe(D - wl - 0.05, wl))) }
+  } else if (fn === CHI) {
+    const bl = Math.min(2.0, D - 0.5)
+    if (bl > 1.2) { items.push(bed(0.05, 0.9, bl, false)); spot('lie', 0, 0.5, 0.2, 0.5, Math.min(bl - 0.1, 1.9)) }
+    const dw = Math.min(1.2, W - 1.25)
+    if (dw >= 0.7 && D >= 2.3) { items.push(...desk(0.05, dw).map((it) => onW(2, it))); spot('desk', 2, 0.05 + dw / 2, 0.92, 0.05 + dw / 2, 0.4) }
+    if (W >= 2.2 && D >= 2.6) { const tb = rect(0.25, 0, 0.8, 0.4); items.push(onW(1, item(tb, [tb, [[0.25, 0.08], [1.05, 0.08]]]))) }
+    if (W >= 2.6 && D >= 2.8) { const r = Math.min(0.55, W * 0.18, D * 0.18); items.push(item(circle(W * 0.62, D * 0.55, r, 28), [circle(W * 0.62, D * 0.55, r, 28), circle(W * 0.62, D * 0.55, r * 0.75, 28)], false)) }
+  } else {
+    let top = 0
+    if (W >= 1.6 && D >= 1.5) { items.push(bath(0, Math.min(1.7, W))); top = 0.72 }
+    else { const sz = Math.min(0.9, W - 0.05, D - 0.75); if (sz > 0.6) { items.push(shower(0, sz)); top = sz } }
+    if (D - top >= 1.1) items.push(onW(2, wc(0.3)))
+    else if (W >= 1.4) items.push(onW(1, wc(top + 0.3)))
+    if (W >= 1.5 && D - top >= 0.9) items.push(onW(2, basin(Math.min(W - 0.35, 0.95))))
+    else if (D - top >= 1.0) items.push(onW(3, basin(Math.min(D - top - 0.35, 0.4))))
+    ex = [W / 2, (top + D) / 2]
+  }
+  return { items, ex, spots }
+}
+
+/** Choose the turn of the room that keeps furniture out of its doorways, then place it, the radiator and the vents on the sheet. */
+/** Doorways stay clear. Furniture is grouped (a bed with its bedside tables, a table with its chairs, a run of kitchen
+ *  units); a group that blocks a doorway slides along its wall, or anywhere if it stands free, to the nearest clear place
+ *  inside the room. If none exists, only the pieces in the way are left out. People's places move with their furniture. */
+const quadAreaB = (p: Poly) => { const b = box([p]); return b.w * b.h }
+function clearDoorways(L: { items: Item[]; spots: Spot[]; ex: Pt | null; W: number; D: number; zones: { x: number; y: number; w: number; h: number }[] }, trial = false) {
+  const { W, D, zones } = L
+  type B = { x: number; y: number; w: number; h: number }
+  const hit = (a: B, z: B, pad = 0) => a.x < z.x + z.w + pad && a.x + a.w > z.x - pad && a.y < z.y + z.h + pad && a.y + a.h > z.y - pad
+  const bx = L.items.map((it) => box([it.fp]))
+  if (!bx.some((b) => zones.some((z) => hit(b, z)))) return // nothing in the way
+  // groups of pieces that touch
+  const par = L.items.map((_, i) => i), f = (i: number): number => (par[i] === i ? i : (par[i] = f(par[i])))
+  for (let i = 0; i < bx.length; i++) for (let j = i + 1; j < bx.length; j++) if (hit(bx[i], bx[j], 0.12)) par[f(i)] = f(j)
+  const groups = new Map<number, number[]>()
+  bx.forEach((_, i) => { const g = f(i); groups.set(g, [...(groups.get(g) ?? []), i]) })
+  const shift = new Map<number, Pt>(), drop = new Set<number>()
+  const fixed: B[] = [] // pieces that stay where they are
+  const clashing = [...groups.values()].filter((m) => m.some((i) => zones.some((z) => hit(bx[i], z))))
+  for (const m of groups.values()) if (!clashing.includes(m)) for (const i of m) fixed.push(bx[i])
+  const slide = (m: number[]): Pt | null => { // nearest clear place for a set of pieces, along their wall
+    const u = box(m.map((i) => L.items[i].fp)), e = 0.06
+    const onTop = u.y < e, onBottom = u.y + u.h > D - e, onLeft = u.x < e, onRight = u.x + u.w > W - e
+    const hor = onTop || onBottom, ver = onLeft || onRight, wide = u.w >= u.h // in a corner, a piece keeps to the wall its long side is against
+    const alongX = hor ? !ver || wide : !ver, alongY = ver ? !hor || !wide : !hor
+    for (let s = 0; s <= 30; s++) for (const [dx, dy] of (s ? [[0.1 * s, 0], [-0.1 * s, 0], [0, 0.1 * s], [0, -0.1 * s]] : [[0, 0]]) as Pt[]) {
+      if ((dx && !alongX) || (dy && !alongY)) continue
+      const ok = m.every((i) => {
+        const b = { x: bx[i].x + dx, y: bx[i].y + dy, w: bx[i].w, h: bx[i].h }
+        return b.x > -0.03 && b.y > -0.03 && b.x + b.w < W + 0.03 && b.y + b.h < D + 0.03 && !zones.some((z) => hit(b, z)) && !(L.items[i].solid && fixed.some((fb) => hit(b, fb, -0.01)))
+      })
+      if (ok) return [dx, dy]
+    }
+    return null
+  }
+  const put = (i: number, d: Pt) => { if (d[0] || d[1]) shift.set(i, d); fixed.push({ ...bx[i], x: bx[i].x + d[0], y: bx[i].y + d[1] }) }
+  for (const m of clashing) {
+    const found = slide(m)
+    if (found) { for (const i of m) put(i, found); continue }
+    // the group will not fit as one: place its pieces one by one, biggest first, and leave out only what cannot go
+    for (const i of m.slice().sort((a, b) => bx[b].w * bx[b].h - bx[a].w * bx[a].h)) { const d = slide([i]); if (d) put(i, d); else drop.add(i) }
+  }
+  const inside = (p: Pt, b: B) => p[0] > b.x - 0.05 && p[0] < b.x + b.w + 0.05 && p[1] > b.y - 0.05 && p[1] < b.y + b.h + 0.05
+  L.spots = L.spots.flatMap((sp) => {
+    const owner = bx.findIndex((b, i) => (shift.has(i) || drop.has(i)) && inside(sp.p, b))
+    if (owner >= 0 && drop.has(owner)) return []
+    const d = owner >= 0 ? shift.get(owner)! : ([0, 0] as Pt)
+    const moved = { ...sp, p: [sp.p[0] + d[0], sp.p[1] + d[1]] as Pt, q: [sp.q[0] + d[0], sp.q[1] + d[1]] as Pt }
+    return zones.some((z) => inside(moved.p, { x: z.x + 0.05, y: z.y + 0.05, w: z.w - 0.1, h: z.h - 0.1 })) ? [] : [moved]
+  })
+  if (L.ex) { const k = bx.findIndex((b, i) => shift.has(i) && inside(L.ex!, b)); if (k >= 0) L.ex = [L.ex[0] + shift.get(k)![0], L.ex[1] + shift.get(k)![1]] }
+  L.items = L.items.flatMap((it, i) => {
+    if (drop.has(i)) return []
+    const d = shift.get(i)
+    if (!d) return [it]
+    const mv = (p: Pt): Pt => [p[0] + d[0], p[1] + d[1]]
+    return [{ ...it, fp: it.fp.map(mv), lines: it.lines.map((l) => l.map(mv)) }]
+  })
+}
+
+function furnish(r: Room, mm: number, rnd: () => number, pad: number): void {
+  const ins = insetQuad(r.ins, [pad, pad, pad, pad]) ?? r.ins
+  let best: { score: number; items: Item[]; ex: Pt | null; spots: Spot[]; rot: number; mir: boolean; W: number; D: number; zones: { x: number; y: number; w: number; h: number }[] } | null = null
+  for (let rot = 0; rot < 4; rot++) for (const mir of [false, true]) {
+    const c = [0, 1, 2, 3].map((k) => ins[(rot + k) % 4])
+    const W = (dist(c[0], c[1]) + dist(c[3], c[2])) / 2 / mm, D = (dist(c[0], c[3]) + dist(c[1], c[2])) / 2 / mm
+    const zones = r.doors.map((d) => {
+      const le = (d.e - rot + 4) % 4
+      const pt = (t: number): Pt => { let [u, v] = le === 0 ? [t, 0] : le === 1 ? [1, t] : le === 2 ? [1 - t, 1] : [0, 1 - t]; if (mir) u = 1 - u; return [u * W, v * D] }
+      const p0 = pt(d.t0), p1 = pt(d.t1), dep = 0.7
+      if (Math.abs(p0[1] - p1[1]) < Math.abs(p0[0] - p1[0])) { const x = Math.min(p0[0], p1[0]) - 0.15, w = Math.abs(p0[0] - p1[0]) + 0.3; return { x, y: p0[1] < D / 2 ? 0 : D - dep, w, h: dep } }
+      const y = Math.min(p0[1], p1[1]) - 0.15, h = Math.abs(p0[1] - p1[1]) + 0.3
+      return { x: p0[0] < W / 2 ? 0 : W - dep, y, w: dep, h }
+    })
+    const lay = layout(r.fn, r.kitchenette, W, D, zones)
+    lay.items = lay.items.filter((it) => { const b = box([it.fp]); return b.x > -0.03 && b.y > -0.03 && b.x + b.w < W + 0.03 && b.y + b.h < D + 0.03 })
+    // judge each orientation after the doorways have been cleared: what is kept counts, what had to go costs a lot
+    const trial = { items: lay.items, spots: lay.spots, ex: lay.ex, W, D, zones }
+    const before = lay.items.reduce((a, it) => a + quadAreaB(it.fp), 0)
+    clearDoorways(trial, true)
+    const kept = trial.items.reduce((a, it) => a + quadAreaB(it.fp), 0)
+    let score = rnd() * 0.01 + (before - kept) * 20 - kept * 0.3 + (trial.items.length < lay.items.length ? 1 : 0)
+    if (!best || score < best.score) best = { score, items: lay.items, ex: lay.ex, spots: lay.spots, rot, mir, W, D, zones }
+  }
+  if (!best) return
+  clearDoorways(best)
+  const { rot, mir, W, D, zones } = best
+  const c = [0, 1, 2, 3].map((k) => ins[(rot + k) % 4])
+  const map = (p: Pt): Pt => { const u = p[0] / W; return bilin(c, mir ? 1 - u : u, p[1] / D) }
+  const toSheet = (it: Item): Item => ({ fp: it.fp.map(map), lines: it.lines.map((l) => l.map(map)), solid: it.solid })
+  r.items = best.items.map(toSheet)
+  r.extract = r.fn === KIT || r.fn === BAT || r.kitchenette ? (best.ex ? map(best.ex) : map([W / 2, D / 2])) : null
+  if (r.fn === KIT && best.ex) r.heaters.push({ p: circle(...map(best.ex), 0.3 * mm, 16), T: 55, rate: 0.12, kind: 'hob' })
+  if (r.kitchenette && best.ex) r.heaters.push({ p: circle(...map(best.ex), 0.3 * mm, 16), T: 55, rate: 0.12, kind: 'hob' })
+  // walls in local terms: 0 y = 0, 1 x = W, 2 y = D, 3 x = 0
+  const at = (li: number, a: number, b: number): Pt => (li === 0 ? [a, b] : li === 1 ? [W - b, a] : li === 2 ? [W - a, D - b] : [b, D - a])
+  const wallLen = (li: number) => (li % 2 ? D : W)
+  const boxes = best.items.filter((it) => it.solid).map((it) => box([it.fp]))
+  const free = (pts: Pt[], pad: number) => pts.every(([x, y]) => !boxes.some((b) => x > b.x - pad && x < b.x + b.w + pad && y > b.y - pad && y < b.y + b.h + pad) && !zones.some((z) => x > z.x && x < z.x + z.w && y > z.y && y < z.y + z.h))
+  const nearestExt = (li: number) => {
+    const m = map(at(li, wallLen(li) / 2, 0))
+    let be = 0, bd = Infinity
+    for (let e = 0; e < 4; e++) { const d = segDist(r.ins[e], r.ins[(e + 1) % 4], m[0], m[1]); if (d < bd) { bd = d; be = e } }
+    return r.ext[be]
+  }
+  const walls = [0, 1, 2, 3].sort((a, b) => Number(nearestExt(b)) - Number(nearestExt(a)) || wallLen(b) - wallLen(a))
+  // radiator (towel rail in a bathroom), under where a window would be: outside walls first
+  const rail = r.fn === BAT
+  outer: for (const li of walls) {
+    const len = wallLen(li), rl = Math.min(rail ? 0.5 : 1.2, len * 0.45)
+    const cands = Array.from({ length: 9 }, (_, i) => 0.15 + ((len - rl - 0.3) * i) / 8).sort((a, b) => Math.abs(a + rl / 2 - len / 2) - Math.abs(b + rl / 2 - len / 2))
+    for (const a0 of cands) {
+      if (!free([at(li, a0, 0.1), at(li, a0 + rl, 0.1), at(li, a0 + rl / 2, 0.1)], 0.05)) continue
+      const draw = rect(a0, 0.04, rl, 0.1).map((p) => at(li, p[0], p[1]))
+      r.items.push({ ...toSheet(item(draw, [draw], false)), rad: true })
+      r.heaters.push({ p: rect(a0, 0, rl, 0.4).map((p) => map(at(li, p[0], p[1]))), T: 0, rate: RAD_RATE, kind: rail ? 'rail' : 'rad' })
+      break outer
+    }
+  }
+  // people: the furniture's spots, plus a few places to walk where the floor is free
+  const solidsL = best.items.filter((it) => it.solid).map((it) => it.fp)
+  const spots: Spot[] = best.spots.slice()
+  for (let k = 0; k < 4; k++) {
+    const x = 0.45 + rnd() * Math.max(0, W - 0.9), y = 0.45 + rnd() * Math.max(0, D - 0.9)
+    if (solidsL.some((f) => inPoly(f, x, y) || segNear(f, x, y, 0.35)) || zones.some((z) => x > z.x && x < z.x + z.w && y > z.y && y < z.y + z.h && rnd() < 0.5)) continue
+    const a = rnd() * Math.PI * 2
+    spots.push({ kind: rnd() < 0.75 ? 'walk' : 'stand', p: [x, y], q: [x + Math.cos(a) * 0.3, y + Math.sin(a) * 0.3] })
+  }
+  r.spots = spots.map((sp) => ({ kind: sp.kind, p: map(sp.p), q: map(sp.q) }))
+  // fresh air into living rooms and bedrooms: a wall vent far from the doors
+  if (r.fn === LIV || r.fn === BED || r.fn === CHI) {
+    let pick: { li: number; a: number; d: number } | null = null
+    const dc = zones.map((z): Pt => [z.x + z.w / 2, z.y + z.h / 2])
+    for (const li of [0, 1, 2, 3]) {
+      const len = wallLen(li)
+      for (let i = 1; i < 8; i++) {
+        const a = (len * i) / 8, p = at(li, a, 0.05)
+        if (!free([at(li, a - 0.25, 0.3), at(li, a + 0.25, 0.3), at(li, a, 0.5)], 0.02)) continue
+        const d = dc.length ? Math.min(...dc.map((q) => Math.hypot(q[0] - p[0], q[1] - p[1]))) : len / 2 - Math.abs(a - len / 2)
+        if (!pick || d > pick.d) pick = { li, a, d }
+      }
+    }
+    if (pick) {
+      const p = map(at(pick.li, pick.a, 0)), q = map(at(pick.li, pick.a, 0.3)), l = dist(p, q) || 1
+      r.vent = { at: p, dir: [(q[0] - p[0]) / l, (q[1] - p[1]) / l] }
+    }
+  }
+}
+
+function segNear(p: Poly, x: number, y: number, d: number): boolean { for (let i = 1; i < p.length; i++) if (segDist(p[i - 1], p[i], x, y) < d) return true; return false }
+
+/** Softer colour ramp: every colour drawn towards the ramp's mean (contrast 1 keeps it as it is). */
+function soften(c: string[], k: number): string[] {
+  const rgb = c.map(hexRgb), m = [0, 1, 2].map((i) => rgb.reduce((a, v) => a + v[i], 0) / rgb.length)
+  return rgb.map((v) => '#' + v.map((x, i) => Math.round(m[i] + (x - m[i]) * k).toString(16).padStart(2, '0')).join(''))
+}
+
+/** People seen from above, as clean outlines (the simpler v4 figures; a hand-drawn block library will replace them):
+ *  body parts are drawn back to front and each hides what lies under it.
+ *  Body frame in metres: a = forward (for lying, from the top of the head towards the feet), b = to the side. */
+type Fig = { out: Poly[]; fine: Poly[]; mask: Poly[] }
+function person(kind0: Spot['kind'], p: Pt, q: Pt, mm0: number, rnd: () => number, sc: number, _fine: boolean): Fig {
+  const kind = kind0 === 'dine' || kind0 === 'desk' ? 'sit' : kind0, mm = mm0 * sc
+  const L = dist(p, q) || 1, f: Pt = [(q[0] - p[0]) / L, (q[1] - p[1]) / L], l: Pt = [-f[1], f[0]]
+  const flip = rnd() < 0.5 ? 1 : -1 // left or right handed poses
+  const parts: { pts: Pt[]; closed: boolean }[] = []
+  const add = (pts: Pt[], closed = true) => parts.push({ pts: closed ? chaikin(pts, 3) : pts, closed })
+  const ell = (a: number, b: number, ra: number, rb: number, rot = 0, n = 20): Pt[] => Array.from({ length: n }, (_, i) => {
+    const t = (i * 2 * Math.PI) / n, x = ra * Math.cos(t), y = rb * Math.sin(t)
+    return [a + x * Math.cos(rot) - y * Math.sin(rot), b + x * Math.sin(rot) + y * Math.cos(rot)] as Pt
+  })
+  const limb = (a0: number, b0: number, a1: number, b1: number, w0: number, w1: number): Pt[] => {
+    const dx = a1 - a0, dy = b1 - b0, len = Math.hypot(dx, dy) || 1, ux = dx / len, uy = dy / len, nx = -uy, ny = ux, out: Pt[] = []
+    for (let i = 0; i <= 6; i++) { const t = -Math.PI / 2 + (i * Math.PI) / 6; out.push([a1 + (ux * Math.cos(t) + nx * Math.sin(t)) * w1 / 2, b1 + (uy * Math.cos(t) + ny * Math.sin(t)) * w1 / 2]) }
+    for (let i = 0; i <= 6; i++) { const t = Math.PI / 2 + (i * Math.PI) / 6; out.push([a0 + (ux * Math.cos(t) + nx * Math.sin(t)) * w0 / 2, b0 + (uy * Math.cos(t) + ny * Math.sin(t)) * w0 / 2]) }
+    return out
+  }
+  const mirror = (half: Pt[]): Pt[] => [...half, ...half.slice(1, -1).reverse().map(([a, b]) => [a, -b] as Pt)]
+  const hand = (a: number, b: number, rot: number) => add(ell(a, b, 0.075, 0.042, rot, 14))
+  const head = (a: number, b: number, rot = 0) => {
+    add(ell(a, b, 0.105, 0.082, rot, 22))
+    add(ell(a + 0.01 * Math.cos(rot), b + 0.084, 0.028, 0.012, rot, 10)); add(ell(a + 0.01 * Math.cos(rot), b - 0.084, 0.028, 0.012, rot, 10))
+    parts.push({ pts: Array.from({ length: 9 }, (_, i) => { const t = 0.6 + i * 0.32, r = 0.015 + i * 0.006; return [a - 0.03 + r * Math.cos(t), b + 0.01 * flip + r * Math.sin(t)] as Pt }), closed: false })
+  }
+  const shoulders = (a: number, w = 1): Pt[] => mirror([[a + 0.085, 0], [a + 0.095, 0.07 * w], [a + 0.08, 0.15 * w], [a + 0.05, 0.215 * w], [a + 0.005, 0.235 * w], [a - 0.05, 0.225 * w], [a - 0.095, 0.17 * w], [a - 0.115, 0.08 * w], [a - 0.12, 0]])
+  if (kind === 'lie') {
+    const covered = rnd() < 0.65
+    if (covered) {
+      parts.push({ pts: chaikin([[0.95, -0.27], [1.3, -0.24], [1.62, -0.2], [1.78, -0.12], [1.8, 0]], 2), closed: false })
+      parts.push({ pts: chaikin([[0.95, 0.27], [1.3, 0.24], [1.62, 0.2], [1.78, 0.12], [1.8, 0]], 2), closed: false })
+      parts.push({ pts: chaikin([[1.25, 0.02], [1.55, 0.03], [1.74, 0.02]], 2), closed: false })
+      add([[0.44, -0.36], [0.5, -0.12], [0.47, 0.1], [0.5, 0.36], [0.62, 0.36], [0.62, -0.36]])
+      add(limb(0.36, 0.22 * flip, 0.66, 0.1 * flip, 0.085, 0.07)); hand(0.71, 0.07 * flip, 0.4 * flip)
+      add(limb(0.36, -0.23 * flip, 0.7, -0.24 * flip, 0.085, 0.07)); hand(0.76, -0.24 * flip, 0)
+      add(shoulders(0.3))
+    } else {
+      add(limb(1.0, 0.1, 1.68, 0.11, 0.16, 0.085)); add(ell(1.76, 0.12, 0.09, 0.045, 0.15, 14))
+      add(limb(1.0, -0.1, 1.68, -0.13, 0.16, 0.085)); add(ell(1.76, -0.14, 0.09, 0.045, -0.15, 14))
+      add(mirror([[0.42, 0], [0.42, 0.2], [0.6, 0.155], [0.78, 0.16], [0.95, 0.19], [1.05, 0.15], [1.06, 0]]))
+      add(limb(0.34, 0.24, 0.86, 0.26, 0.09, 0.07)); hand(0.92, 0.26, 0.1)
+      add(limb(0.34, -0.24, 0.62, -0.12, 0.09, 0.07)); hand(0.66, -0.1, -0.5)
+      add(shoulders(0.3))
+    }
+    head(0.12, 0.01 * flip, 0.08 * flip)
+  } else if (kind === 'sit') {
+    add(ell(0.6, 0.11, 0.11, 0.045, 0.1, 14)); add(ell(0.6, -0.11, 0.11, 0.045, -0.1, 14))
+    add(limb(0.02, 0.1, 0.5, 0.11, 0.17, 0.12)); add(limb(0.02, -0.1, 0.5, -0.11, 0.17, 0.12))
+    add(limb(0.04, 0.22, 0.32, 0.17, 0.085, 0.07)); hand(0.37, 0.15, -0.3)
+    if (rnd() < 0.5) { add(limb(0.04, -0.22, 0.32, -0.17, 0.085, 0.07)); hand(0.37, -0.15, 0.3) }
+    else { add(limb(0.0, -0.23, 0.08, -0.31, 0.085, 0.07)); hand(0.14, -0.33, 0.6) }
+    add(shoulders(0))
+    head(0.03, 0)
+  } else if (kind === 'stand') {
+    add(ell(0.14, 0.1, 0.08, 0.04, 0, 12)); add(ell(0.14, -0.1, 0.08, 0.04, 0, 12))
+    add(limb(0.03, 0.21, 0.3, 0.16, 0.085, 0.07)); hand(0.35, 0.14, -0.2)
+    add(limb(0.03, -0.21, 0.28, -0.2, 0.085, 0.07)); hand(0.33, -0.2, 0.1)
+    add(shoulders(0))
+    head(0.03, 0)
+  } else {
+    const s = flip
+    add(ell(0.3, 0.1 * s, 0.13, 0.048, 0.05 * s, 14)); add(ell(-0.24, -0.1 * s, 0.13, 0.048, -0.05 * s, 14))
+    add(limb(0.0, 0.22 * s, -0.24, 0.24 * s, 0.085, 0.07)); hand(-0.3, 0.25 * s, 0.1 * s)
+    add(limb(0.02, -0.22 * s, 0.24, -0.2 * s, 0.085, 0.07)); hand(0.3, -0.19 * s, -0.1 * s)
+    add(shoulders(0).map(([a, b]) => [a * Math.cos(0.12 * s) - b * Math.sin(0.12 * s), a * Math.sin(0.12 * s) + b * Math.cos(0.12 * s)] as Pt))
+    head(0.03, 0)
+  }
+  const out: Poly[] = [], mask: Poly[] = []
+  const toSheet = ([a, b]: Pt): Pt => [p[0] + (f[0] * a + l[0] * b) * mm, p[1] + (f[1] * a + l[1] * b) * mm]
+  parts.forEach((part, k) => {
+    const pts = part.closed ? [...part.pts, part.pts[0]] : part.pts
+    if (part.closed) mask.push(pts.map(toSheet))
+    const own = bbox(pts), covers = parts.slice(k + 1).filter((o) => o.closed).map((o) => ({ c: o.pts, b: bbox(o.pts) })).filter(({ b }) => b[0] <= own[2] && b[2] >= own[0] && b[1] <= own[3] && b[3] >= own[1])
+    let cur: Pt[] = []
+    for (let i = 0; i < pts.length; i++) {
+      const steps = i ? Math.max(1, Math.ceil(dist(pts[i - 1], pts[i]) / 0.006)) : 1
+      for (let s2 = i ? 1 : 0; s2 <= (i ? steps : 0); s2++) {
+        const pt = i ? lerp(pts[i - 1], pts[i], s2 / steps) : pts[0]
+        if (covers.some(({ c, b }) => pt[0] >= b[0] && pt[0] <= b[2] && pt[1] >= b[1] && pt[1] <= b[3] && inPoly(c, pt[0], pt[1]))) { if (cur.length > 1) out.push(simplifyPts(cur).map(toSheet)); cur = [] }
+        else cur.push(pt)
+      }
+    }
+    if (cur.length > 1) out.push(simplifyPts(cur).map(toSheet))
+  })
+  return { out, fine: [], mask }
+}
+function bbox(P: Pt[]): number[] { let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity; for (const [x, y] of P) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y } return [x0, y0, x1, y1] }
+function chaikin(P: Pt[], n: number): Pt[] {
+  let Q = P
+  for (let k = 0; k < n; k++) {
+    const R: Pt[] = []
+    for (let i = 0; i < Q.length; i++) { const a = Q[i], b = Q[(i + 1) % Q.length]; R.push([a[0] * 0.75 + b[0] * 0.25, a[1] * 0.75 + b[1] * 0.25], [a[0] * 0.25 + b[0] * 0.75, a[1] * 0.25 + b[1] * 0.75]) }
+    Q = R
+  }
+  return Q
+}
+function simplifyPts(P: Pt[]): Pt[] {
+  if (P.length < 3) return P
+  const out: Pt[] = [P[0]]
+  for (let i = 1; i < P.length - 1; i++) { const a = out[out.length - 1], b = P[i], c = P[i + 1]; if (Math.abs((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])) > 2e-6) out.push(b) }
+  out.push(P[P.length - 1])
+  return out
+}
+
+function dashed(p: Poly, on: number, off: number): Poly[] {
+  const out: Poly[] = []
+  let cur: Poly = [p[0]], d = 0, draw = true
+  for (let i = 1; i < p.length; i++) {
+    let [ax, ay] = p[i - 1]
+    const [bx, by] = p[i]
+    let L = Math.hypot(bx - ax, by - ay)
+    while (L > 0) {
+      const lim = draw ? on : off, step = Math.min(L, lim - d)
+      const t = step / L, nx = ax + (bx - ax) * t, ny = ay + (by - ay) * t
+      if (draw) cur.push([nx, ny])
+      d += step; L -= step; ax = nx; ay = ny
+      if (d >= lim - 1e-9) { if (draw && cur.length > 1) out.push(cur); draw = !draw; d = 0; cur = [[ax, ay]] }
+    }
+  }
+  if (draw && cur.length > 1) out.push(cur)
+  return out
+}
+
+/** One pen stroke per arrow: shaft, then the head (open, or filled with nested triangles). */
+function arrow(x: number, y: number, dx: number, dy: number, L: number, head: number, filled: boolean, pen: number): Poly {
+  const at = (a: number, b: number): Pt => [x + dx * a - dy * b, y + dy * a + dx * b]
+  const tip = L / 2, hw = head * 0.36
+  if (!filled) return [at(-L / 2, 0), at(tip, 0), at(tip - head, hw), at(tip, 0), at(tip - head, -hw)]
+  const P: Poly = [at(-L / 2, 0), at(tip - head, 0)]
+  for (let k = 0; k < 12; k++) {
+    const i = k * pen * 0.8, w = hw - i * 1.36, b = tip - head + i, e = tip - i * 2.9
+    if (w <= 0 || e <= b) { P.push(at((b + e) / 2, 0)); break }
+    P.push(at(b, w), at(e, 0), at(b, -w), at(b, w))
+  }
+  return P
+}
+
+// ==================================================================== numbers and colours
+function niceStep(v: number): number { const e = Math.pow(10, Math.floor(Math.log10(v))), f = v / e; return (f < 1.5 ? 1 : f < 3.5 ? 2 : f < 7.5 ? 5 : 10) * e }
+function niceUp(v: number): number { const e = Math.pow(10, Math.floor(Math.log10(v))), f = v / e; return (f <= 1 ? 1 : f <= 1.5 ? 1.5 : f <= 2 ? 2 : f <= 3 ? 3 : f <= 5 ? 5 : f <= 7.5 ? 7.5 : 10) * e }
+function fmtT(t: number): string { return `${t.toFixed(1)} °C` }
+function fmtV(v: number): string { return `${v.toFixed(v < 1 ? 2 : 1)} m/s` }
+function fmtTime(t: number): string { return t < 120 ? `${Math.round(t)} s` : t < 7200 ? `${Math.round(t / 60)} min` : `${(t / 3600).toFixed(1)} h` }
+function hexRgb(h: string): [number, number, number] {
+  const v = h.length === 4 ? h.slice(1).split('').map((c) => c + c).join('') : h.slice(1, 7), n = parseInt(v, 16)
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255]
+}
+function rampAt(c: string[], t: number): string {
+  const f = Math.max(0, Math.min(1, t)) * (c.length - 1), i = Math.min(c.length - 2, Math.floor(f)), a = hexRgb(c[i]), b = hexRgb(c[i + 1])
+  return '#' + a.map((v, k) => Math.round(v + (b[k] - v) * (f - i)).toString(16).padStart(2, '0')).join('')
+}

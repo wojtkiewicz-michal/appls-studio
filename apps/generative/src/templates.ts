@@ -5,6 +5,8 @@ import crackedStrata from "./templates/cracked-strata.txt?raw";
 import murmuration from "./templates/murmuration.txt?raw";
 import sunset from "./templates/sunset.txt?raw";
 import sunsetWaves from "./templates/sunset-waves.txt?raw";
+import convection from "./templates/convection.txt?raw";
+import convectionPlan from "./templates/convection-plan.txt?raw";
 
 export const TEMPLATES: Record<string, string> = {
   "Flow field": `// Flow field · evenly spaced streamlines, two pens
@@ -151,10 +153,12 @@ export default sketch((s) => {
   "Komorebi (motion)": komorebi,
   "Sunset": sunset,
   "Sunset soft waves": sunsetWaves,
+  "Convection (motion)": convection,
+  "Convection plan": convectionPlan,
 };
 
 /** Finished artworks (the rest are starting points). */
-export const ARTWORKS = ["Scribble pen (image)", "Cracked strata", "Murmuration", "Komorebi (motion)", "Sunset", "Sunset soft waves"];
+export const ARTWORKS = ["Scribble pen (image)", "Cracked strata", "Murmuration", "Komorebi (motion)", "Sunset", "Sunset soft waves", "Convection (motion)", "Convection plan"];
 
 /** First comment line of a template, as a one-line description. */
 export function templateNote(name: string): string {
